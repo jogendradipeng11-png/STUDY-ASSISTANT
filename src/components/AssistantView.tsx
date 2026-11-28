@@ -2621,7 +2621,15 @@ export function AssistantView({
                         <p className="whitespace-pre-wrap">{msg.content}</p>
                       </div>
                     ) : (
-                      <div className="w-full bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-5 py-4 space-y-4">
+                      <div className="w-full bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-3 sm:px-5 py-3.5 sm:py-4 space-y-4 min-w-0 overflow-hidden">
+                        {/* Generated Narrated Animated 3D Study Video (shown first so immediately visible on mobile) */}
+                        {msg.studyVideo && (
+                          <StudyVideoPlayer
+                            storyboard={msg.studyVideo}
+                            videoLinks={msg.studyVideoLinks}
+                          />
+                        )}
+
                         <div className="jarvis-prose">
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>
                             {msg.content}
@@ -2631,14 +2639,6 @@ export function AssistantView({
                         {/* Generated Study Picture / Diagram */}
                         {msg.studyDiagram && (
                           <StudyDiagramCard diagram={msg.studyDiagram} />
-                        )}
-
-                        {/* Generated Narrated Animated Study Video */}
-                        {msg.studyVideo && (
-                          <StudyVideoPlayer
-                            storyboard={msg.studyVideo}
-                            videoLinks={msg.studyVideoLinks}
-                          />
                         )}
 
                         {/* Verified Educational Reference Photos */}

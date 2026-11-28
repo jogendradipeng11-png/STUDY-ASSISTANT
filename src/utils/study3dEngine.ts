@@ -3047,6 +3047,7 @@ export class Study3DViewportEngine {
   private cinematicCamInit = false;
   private frameId = 0;
   private disposed = false;
+  private contextLost = false;
   private elapsed = 0;
   private lastTs = 0;
   private autoRotate = true;
@@ -3056,33 +3057,50 @@ export class Study3DViewportEngine {
     width: number;
     height: number;
     interactive?: boolean;
+    offscreen?: boolean;
   }) {
     this.isSoftwareGl = detectSoftwareWebGl();
+    const isSmallMobile =
+      typeof window !== "undefined" && window.innerWidth < 768;
     this.renderer = new THREE.WebGLRenderer({
       canvas: options.canvas,
-      antialias: !this.isSoftwareGl,
-      powerPreference: "high-performance",
+      antialias: !this.isSoftwareGl && !options.offscreen,
+      powerPreference: isSmallMobile ? "default" : "high-performance",
       preserveDrawingBuffer: true,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
+    // Cap pixel ratio to 1 for offscreen/export buffers and max 1.5 on small mobile GPUs to prevent OOM/blank frames
+    const maxDpr = options.offscreen ? 1 : isSmallMobile ? 1.5 : 2;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr)
     );
     this.renderer.setSize(options.width, options.height, false);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    this.renderer.domElement.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+    });
+    this.renderer.domElement.addEventListener("webglcontextrestored", () => {
+      this.contextLost = false;
+    });
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color("#DCE7F2");
     this.scene.fog = new THREE.FogExp2("#DCE7F2", 0.025);
 
     // Mandatory Studio PBR Environment Map (RoomEnvironment)
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environment = this.envTexture;
-    pmrem.dispose();
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.scene.environment = this.envTexture;
+      pmrem.dispose();
+    } catch {
+      this.envTexture = null;
+    }
 
     this.camera = new THREE.PerspectiveCamera(
       38,
@@ -3100,7 +3118,8 @@ export class Study3DViewportEngine {
     this.keyLight = new THREE.DirectionalLight("#FFF8EB", 2.45);
     this.keyLight.position.set(5.5, 8.8, 5.5);
     this.keyLight.castShadow = !this.isSoftwareGl;
-    this.keyLight.shadow.mapSize.set(1024, 1024);
+    const shadowRes = options.offscreen || isSmallMobile ? 512 : 1024;
+    this.keyLight.shadow.mapSize.set(shadowRes, shadowRes);
     this.keyLight.shadow.camera.near = 1;
     this.keyLight.shadow.camera.far = 26;
     const d = 5.6;
@@ -3174,6 +3193,16 @@ export class Study3DViewportEngine {
 
   public get domElement(): HTMLCanvasElement {
     return this.renderer.domElement;
+  }
+
+  public isHealthy(): boolean {
+    if (this.disposed || this.contextLost) return false;
+    try {
+      const gl = this.renderer.getContext();
+      return Boolean(gl && !gl.isContextLost());
+    } catch {
+      return false;
+    }
   }
 
   public resize(width: number, height: number): void {
@@ -3368,9 +3397,10 @@ export class Study3DViewportEngine {
     timeSec: number,
     sceneIndex: number,
     sceneProgress: number,
-    dt = 0.033
+    dt = 0.033,
+    centerSubject = false
   ): void {
-    if (this.disposed) return;
+    if (!this.isHealthy()) return;
     this.activeModel?.update(timeSec);
 
     const baseDist = this.activeBlueprint?.archetype === "solar" ? 8.2 : 5.75;
@@ -3424,8 +3454,8 @@ export class Study3DViewportEngine {
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camGoalVec.z, 2.6, safeDt);
     }
 
-    // Offset look-at slightly left so the physical 3D subject sits prominently on the bright right ~64% of the video
-    _targetVec.set(-1.12, 1.52, 0);
+    // Center the 3D subject on compact mobile screens; offset slightly right on wide desktop/export frames
+    _targetVec.set(centerSubject ? 0 : -1.12, 1.52, 0);
     this.camera.lookAt(_targetVec);
     this.camera.updateMatrixWorld();
     this.renderer.render(this.scene, this.camera);

@@ -413,14 +413,14 @@ export function StudyMediaStudioModal({
       role="dialog"
       aria-modal="true"
       aria-label="Free Search, Picture, and Video Studio"
-      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
+      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-2 sm:p-6"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-4xl max-h-[90vh] bg-white border border-slate-200 rounded-2xl shadow-xl flex flex-col overflow-hidden">
+      <div className="w-full max-w-4xl max-h-[94vh] sm:max-h-[90vh] bg-white border border-slate-200 rounded-2xl shadow-xl flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-white shrink-0">
+        <div className="px-3.5 sm:px-6 py-3 sm:py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 bg-white shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm sm:text-base font-bold text-slate-900">
@@ -483,7 +483,7 @@ export function StudyMediaStudioModal({
             e.preventDefault();
             void runGeneration(mode, prompt);
           }}
-          className="px-4 sm:px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-col gap-2 shrink-0"
+          className="px-3.5 sm:px-6 py-2.5 sm:py-3 bg-slate-50 border-b border-slate-200 flex flex-col gap-2 shrink-0"
         >
           <div className="flex flex-col sm:flex-row gap-2">
             <input
@@ -495,13 +495,16 @@ export function StudyMediaStudioModal({
               className="flex-1 min-w-0 px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
             />
             {mode === "video" && (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-2 bg-white border border-slate-300 rounded-xl shrink-0">
+              <label className="flex sm:inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 rounded-xl w-full sm:w-auto shrink-0">
                 <Globe className="h-4 w-4 text-indigo-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+                  Video Language:
+                </span>
                 <select
                   aria-label="3D Video Lesson Language"
                   value={videoLangOption}
                   onChange={(e) => setVideoLangOption(e.target.value)}
-                  className="bg-transparent text-xs sm:text-sm font-medium text-slate-800 focus:outline-none max-w-[165px] cursor-pointer"
+                  className="bg-transparent text-xs sm:text-sm font-medium text-slate-800 focus:outline-none flex-1 sm:flex-none sm:max-w-[175px] min-w-0 cursor-pointer"
                 >
                   {WORLD_TRANSLATION_LANGUAGES.map((lang) => (
                     <option key={lang.id} value={lang.id}>
@@ -510,7 +513,7 @@ export function StudyMediaStudioModal({
                   ))}
                   <option value="__custom__">Other Language (Type Any)...</option>
                 </select>
-              </div>
+              </label>
             )}
             <button
               type="submit"
@@ -543,7 +546,7 @@ export function StudyMediaStudioModal({
         </form>
 
         {/* Scrollable Result Viewport */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5 bg-[#F8FAFC]">
+        <div className="flex-1 overflow-y-auto px-2.5 sm:px-6 py-3.5 sm:py-5 space-y-4 sm:space-y-5 bg-[#F8FAFC]">
           {errorMsg && (
             <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs sm:text-sm text-red-800 flex items-center justify-between gap-3">
               <span>{errorMsg}</span>
@@ -559,7 +562,7 @@ export function StudyMediaStudioModal({
           )}
 
           {isLoading ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-8 flex flex-col items-center justify-center text-center gap-3">
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 flex flex-col items-center justify-center text-center gap-3">
               <Loader2 className="h-7 w-7 animate-spin text-blue-700" />
               <p className="text-sm font-semibold text-slate-900">
                 {activeMeta.loadingText}
@@ -569,24 +572,24 @@ export function StudyMediaStudioModal({
               </p>
             </div>
           ) : currentResult ? (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5">
-              {currentResult.reply && (
-                <div className="jarvis-prose">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {currentResult.reply}
-                  </ReactMarkdown>
-                </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-3 sm:p-6 space-y-4 sm:space-y-5 min-w-0 overflow-hidden">
+              {currentResult.storyboard && (
+                <StudyVideoPlayer
+                  storyboard={currentResult.storyboard}
+                  videoLinks={currentResult.videoLinks}
+                />
               )}
 
               {currentResult.diagram && (
                 <StudyDiagramCard diagram={currentResult.diagram} />
               )}
 
-              {currentResult.storyboard && (
-                <StudyVideoPlayer
-                  storyboard={currentResult.storyboard}
-                  videoLinks={currentResult.videoLinks}
-                />
+              {currentResult.reply && (
+                <div className="jarvis-prose">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {currentResult.reply}
+                  </ReactMarkdown>
+                </div>
               )}
 
               {currentResult.photos && currentResult.photos.length > 0 && (

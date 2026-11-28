@@ -848,6 +848,13 @@ function drawSceneVisualAccent(
   ctx.restore();
 }
 
+interface DrawVideoFrameOptions {
+  /** When true, WebGL is already mounted behind this canvas so we clear transparently instead of drawImage(). */
+  transparentOverlay?: boolean;
+  /** When true (narrow mobile screens), omit the left side-card & bottom subtitle bar so 100% of the 3D scene is unobstructed; lesson text renders cleanly below the viewport. */
+  compactMobileHud?: boolean;
+}
+
 function drawStudyVideoFrame(
   ctx: CanvasRenderingContext2D,
   storyboard: StudyVideoStoryboard,
@@ -856,7 +863,8 @@ function drawStudyVideoFrame(
   globalTimeSec: number,
   webgl3dCanvas?: HTMLCanvasElement | null,
   projectedLabels?: Study3DProjectedLabel[],
-  waitingForNextStep = false
+  waitingForNextStep = false,
+  options: DrawVideoFrameOptions = {}
 ) {
   const W = ctx.canvas.width;
   const H = ctx.canvas.height;
@@ -866,19 +874,34 @@ function drawStudyVideoFrame(
   const scene = scenes[sceneIndex] || scenes[0];
   if (!scene) return;
 
+  const { transparentOverlay = false, compactMobileHud = false } = options;
+
   ctx.save();
+  ctx.clearRect(0, 0, W, H);
   ctx.scale(scale, scale);
   const vW = 960;
   const vH = 540;
-  const has3d = Boolean(
-    webgl3dCanvas && webgl3dCanvas.width > 0 && webgl3dCanvas.height > 0
-  );
+  const has3d =
+    transparentOverlay ||
+    Boolean(webgl3dCanvas && webgl3dCanvas.width > 0 && webgl3dCanvas.height > 0);
 
-  if (has3d && webgl3dCanvas) {
-    // 1. Bright, unobstructed Real 3D Physical PBR Documentary Viewport
-    ctx.drawImage(webgl3dCanvas, 0, 0, vW, vH);
+  if (transparentOverlay) {
+    // Live mounted WebGL canvas renders right underneath — only add a gentle top edge vignette
+    const topVignette = ctx.createLinearGradient(0, 0, 0, 68);
+    topVignette.addColorStop(0, "rgba(2, 6, 23, 0.52)");
+    topVignette.addColorStop(1, "rgba(2, 6, 23, 0)");
+    ctx.fillStyle = topVignette;
+    ctx.fillRect(0, 0, vW, 68);
+  } else if (has3d && webgl3dCanvas) {
+    // Export / composited 3D mode: paint dark safety backdrop first so even a glitch never leaves transparency
+    ctx.fillStyle = "#0F172A";
+    ctx.fillRect(0, 0, vW, vH);
+    try {
+      ctx.drawImage(webgl3dCanvas, 0, 0, vW, vH);
+    } catch {
+      // ignore transient drawImage errors
+    }
 
-    // Very subtle top & bottom edge vignettes ONLY — keep the right 64% physical 3D subject crystal clear!
     const topVignette = ctx.createLinearGradient(0, 0, 0, 68);
     topVignette.addColorStop(0, "rgba(2, 6, 23, 0.52)");
     topVignette.addColorStop(1, "rgba(2, 6, 23, 0)");
@@ -916,18 +939,25 @@ function drawStudyVideoFrame(
   ctx.fillStyle = accent;
   ctx.fillRect(0, 46, vW, 2);
 
-  ctx.fillStyle = "#F8FAFC";
-  ctx.font = "700 17px Inter, system-ui, -apple-system, sans-serif";
-  ctx.fillText(storyboard.title.slice(0, 52), 20, 30);
-
   const cleanBadgeLang =
     storyboard.language &&
     storyboard.language.toLowerCase() !== "auto-detect"
-      ? `${storyboard.language.slice(0, 18)} · `
+      ? `${storyboard.language.slice(0, 20)} · `
       : "";
   const stepBadgeText = `${cleanBadgeLang}Step ${sceneIndex + 1} of ${scenes.length}`;
-  ctx.font = "600 12px Inter, system-ui, sans-serif";
-  const badgeW = ctx.measureText(stepBadgeText).width + 22;
+  ctx.font = "600 13px Inter, system-ui, -apple-system, sans-serif";
+  const badgeW = ctx.measureText(stepBadgeText).width + 24;
+
+  ctx.fillStyle = "#F8FAFC";
+  ctx.font = "700 17px Inter, system-ui, -apple-system, sans-serif";
+  const maxTitleW = Math.max(220, vW - badgeW - 56);
+  let titleTxt = storyboard.title || "";
+  while (titleTxt.length > 6 && ctx.measureText(titleTxt).width > maxTitleW) {
+    titleTxt = `${titleTxt.slice(0, -2)}…`;
+  }
+  ctx.fillText(titleTxt, 20, 30);
+
+  ctx.font = "600 13px Inter, system-ui, -apple-system, sans-serif";
   ctx.fillStyle = "rgba(30, 41, 59, 0.95)";
   drawRoundedRect(ctx, vW - badgeW - 18, 11, badgeW, 26, 6);
   ctx.fill();
@@ -935,17 +965,18 @@ function drawStudyVideoFrame(
   ctx.lineWidth = 1.2;
   ctx.stroke();
   ctx.fillStyle = "#F8FAFC";
-  ctx.fillText(stepBadgeText, vW - badgeW - 7, 28);
+  ctx.fillText(stepBadgeText, vW - badgeW - 6, 28);
 
-  // 3. Projected 3D Physical Part Callout Pins over the right 3D zone (x >= 365)
+  // 3. Projected 3D Physical Part Callout Pins
   if (has3d && projectedLabels && projectedLabels.length > 0) {
     const usedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
-    ctx.font = "600 12px Inter, system-ui, sans-serif";
+    ctx.font = "600 13px Inter, system-ui, -apple-system, sans-serif";
+    const minAnchorX = compactMobileHud ? 28 : 355;
+    const maxAnchorY = compactMobileHud ? vH - 34 : 416;
 
     for (const item of projectedLabels) {
       if (!item.visible) continue;
-      // Only annotate physical points visible in the unobstructed right 3D stage
-      if (item.x < 355 || item.x > vW - 22 || item.y < 64 || item.y > 416) continue;
+      if (item.x < minAnchorX || item.x > vW - 22 || item.y < 64 || item.y > maxAnchorY) continue;
 
       const labelText = item.label.slice(0, 30);
       const textW = ctx.measureText(labelText).width;
@@ -1008,124 +1039,128 @@ function drawStudyVideoFrame(
     }
   }
 
-  // 4. Compact Left Classroom Teaching Card (leaves right ~64% completely bright for the 3D model!)
-  const fadeIn = Math.min(1, sceneProgress * 4.0);
-  const slideX = (1 - fadeIn) * 10;
-  const cardX = 16;
-  const cardY = 60;
-  const cardW = has3d ? 326 : 520;
-  const cardH = 362;
+  // 4. Compact Left Classroom Teaching Card (desktop & exported video; skipped on narrow mobile 3D stage so 100% of the 3D scene stays visible!)
+  if (!compactMobileHud || !has3d) {
+    const fadeIn = Math.min(1, sceneProgress * 4.0);
+    const slideX = (1 - fadeIn) * 10;
+    const cardX = 16;
+    const cardY = 60;
+    const cardW = has3d ? 326 : 520;
+    const cardH = 362;
 
-  ctx.save();
-  ctx.globalAlpha = fadeIn;
-
-  // Crisp translucent teaching card
-  ctx.fillStyle = has3d ? "rgba(15, 23, 42, 0.84)" : "rgba(15, 23, 42, 0.72)";
-  drawRoundedRect(ctx, cardX + slideX, cardY, cardW, cardH, 10);
-  ctx.fill();
-  ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  // Accent vertical left bar
-  ctx.fillStyle = accent;
-  drawRoundedRect(ctx, cardX + slideX, cardY + 12, 4, cardH - 24, 2);
-  ctx.fill();
-
-  const innerX = cardX + 18 + slideX;
-  const innerW = cardW - 32;
-
-  // Step tag
-  ctx.fillStyle = "#93C5FD";
-  ctx.font = "700 11px Inter, system-ui, sans-serif";
-  ctx.fillText(`STEP ${sceneIndex + 1} · EASY EXPLANATION`, innerX, cardY + 26);
-
-  // Scene Heading
-  ctx.fillStyle = "#FFFFFF";
-  ctx.font = "700 20px Inter, system-ui, -apple-system, sans-serif";
-  const headingLines = wrapCanvasLines(ctx, scene.heading, innerW, 2);
-  headingLines.forEach((line, idx) => {
-    ctx.fillText(line, innerX, cardY + 54 + idx * 25);
-  });
-
-  // Simple Student Bullet Points (revealed gently one by one)
-  const bulletStartY = cardY + 66 + headingLines.length * 25;
-  ctx.font = "500 14px Inter, system-ui, -apple-system, sans-serif";
-  const bullets = (scene.bulletPoints || []).slice(0, 3);
-  let cursorY = bulletStartY;
-  bullets.forEach((pt, idx) => {
-    const bulletAlpha = Math.min(1, Math.max(0, (sceneProgress - idx * 0.16) * 4.5));
     ctx.save();
-    ctx.globalAlpha = fadeIn * bulletAlpha;
-    ctx.fillStyle = accent;
-    ctx.beginPath();
-    ctx.arc(innerX + 5, cursorY - 5, 3.5, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.globalAlpha = fadeIn;
 
-    ctx.fillStyle = "#E2E8F0";
-    const wrapped = wrapCanvasLines(ctx, pt, innerW - 18, 2);
-    wrapped.forEach((line, lIdx) => {
-      ctx.fillText(line, innerX + 16, cursorY + lIdx * 18);
-    });
-    cursorY += wrapped.length * 18 + 14;
-    ctx.restore();
-  });
-
-  // Highlighted Easy Takeaway Card anchored cleanly inside bottom of teaching panel
-  if (scene.keyFact) {
-    const factBoxH = 74;
-    const factBoxY = cardY + cardH - factBoxH - 14;
-    ctx.fillStyle = "rgba(2, 6, 23, 0.72)";
-    drawRoundedRect(ctx, innerX, factBoxY, innerW, factBoxH, 8);
+    // Crisp translucent teaching card
+    ctx.fillStyle = has3d ? "rgba(15, 23, 42, 0.84)" : "rgba(15, 23, 42, 0.72)";
+    drawRoundedRect(ctx, cardX + slideX, cardY, cardW, cardH, 10);
     ctx.fill();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+    ctx.lineWidth = 1;
     ctx.stroke();
 
+    // Accent vertical left bar
+    ctx.fillStyle = accent;
+    drawRoundedRect(ctx, cardX + slideX, cardY + 12, 4, cardH - 24, 2);
+    ctx.fill();
+
+    const innerX = cardX + 18 + slideX;
+    const innerW = cardW - 32;
+
+    // Step tag
     ctx.fillStyle = "#93C5FD";
-    ctx.font = "700 10px Inter, system-ui, sans-serif";
-    ctx.fillText("EASY TO REMEMBER", innerX + 12, factBoxY + 18);
+    ctx.font = "700 11px Inter, system-ui, -apple-system, sans-serif";
+    ctx.fillText(`STEP ${sceneIndex + 1} · EASY EXPLANATION`, innerX, cardY + 26);
 
-    ctx.fillStyle = "#F8FAFC";
-    ctx.font = "600 13px Inter, system-ui, sans-serif";
-    const factLines = wrapCanvasLines(ctx, scene.keyFact, innerW - 24, 2);
-    factLines.forEach((line, idx) => {
-      ctx.fillText(line, innerX + 12, factBoxY + 38 + idx * 17);
+    // Scene Heading
+    ctx.fillStyle = "#FFFFFF";
+    ctx.font = "700 20px Inter, system-ui, -apple-system, sans-serif";
+    const headingLines = wrapCanvasLines(ctx, scene.heading, innerW, 2);
+    headingLines.forEach((line, idx) => {
+      ctx.fillText(line, innerX, cardY + 54 + idx * 25);
     });
-  }
 
-  ctx.restore();
+    // Simple Student Bullet Points (revealed gently one by one)
+    const bulletStartY = cardY + 66 + headingLines.length * 25;
+    ctx.font = "500 14px Inter, system-ui, -apple-system, sans-serif";
+    const bullets = (scene.bulletPoints || []).slice(0, 3);
+    let cursorY = bulletStartY;
+    bullets.forEach((pt, idx) => {
+      const bulletAlpha = Math.min(1, Math.max(0, (sceneProgress - idx * 0.16) * 4.5));
+      ctx.save();
+      ctx.globalAlpha = fadeIn * bulletAlpha;
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(innerX + 5, cursorY - 5, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#E2E8F0";
+      const wrapped = wrapCanvasLines(ctx, pt, innerW - 18, 2);
+      wrapped.forEach((line, lIdx) => {
+        ctx.fillText(line, innerX + 16, cursorY + lIdx * 18);
+      });
+      cursorY += wrapped.length * 18 + 14;
+      ctx.restore();
+    });
+
+    // Highlighted Easy Takeaway Card anchored cleanly inside bottom of teaching panel
+    if (scene.keyFact) {
+      const factBoxH = 74;
+      const factBoxY = cardY + cardH - factBoxH - 14;
+      ctx.fillStyle = "rgba(2, 6, 23, 0.72)";
+      drawRoundedRect(ctx, innerX, factBoxY, innerW, factBoxH, 8);
+      ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = "#93C5FD";
+      ctx.font = "700 10px Inter, system-ui, -apple-system, sans-serif";
+      ctx.fillText("EASY TO REMEMBER", innerX + 12, factBoxY + 18);
+
+      ctx.fillStyle = "#F8FAFC";
+      ctx.font = "600 13px Inter, system-ui, -apple-system, sans-serif";
+      const factLines = wrapCanvasLines(ctx, scene.keyFact, innerW - 24, 2);
+      factLines.forEach((line, idx) => {
+        ctx.fillText(line, innerX + 12, factBoxY + 38 + idx * 17);
+      });
+    }
+
+    ctx.restore();
+  }
 
   // 5. Right animated vector visual ONLY in 2D Slides mode
   if (!has3d) {
     drawSceneVisualAccent(ctx, scene.visualAccent, 745, 235, globalTimeSec * 0.55, accent);
   }
 
-  // 6. Generous Bottom Teacher Subtitle Bar (up to 3 full readable lines — zero cut-offs!)
-  const subBarH = 104;
-  ctx.fillStyle = "rgba(2, 6, 23, 0.90)";
-  ctx.fillRect(0, vH - subBarH, vW, subBarH);
-  ctx.fillStyle = "rgba(148, 163, 184, 0.2)";
-  ctx.fillRect(0, vH - subBarH, vW, 1);
+  // 6. Generous Bottom Teacher Subtitle Bar (desktop & exported video; mobile reads crisp HTML panel directly underneath)
+  const subBarH = compactMobileHud && has3d ? 0 : 104;
+  if (subBarH > 0) {
+    ctx.fillStyle = "rgba(2, 6, 23, 0.90)";
+    ctx.fillRect(0, vH - subBarH, vW, subBarH);
+    ctx.fillStyle = "rgba(148, 163, 184, 0.2)";
+    ctx.fillRect(0, vH - subBarH, vW, 1);
 
-  ctx.fillStyle = "#F8FAFC";
-  ctx.font = "500 16px Inter, system-ui, -apple-system, sans-serif";
-  const subLines = wrapCanvasLines(ctx, scene.narration, vW - 64, 3);
-  const startSubY =
-    subLines.length === 1
-      ? vH - 50
-      : subLines.length === 2
-        ? vH - 64
-        : vH - 76;
-  subLines.forEach((line, idx) => {
-    const textW = ctx.measureText(line).width;
-    ctx.fillText(line, (vW - textW) / 2, startSubY + idx * 23);
-  });
+    ctx.fillStyle = "#F8FAFC";
+    ctx.font = "500 16px Inter, system-ui, -apple-system, sans-serif";
+    const subLines = wrapCanvasLines(ctx, scene.narration, vW - 64, 3);
+    const startSubY =
+      subLines.length === 1
+        ? vH - 50
+        : subLines.length === 2
+          ? vH - 64
+          : vH - 76;
+    subLines.forEach((line, idx) => {
+      const textW = ctx.measureText(line).width;
+      ctx.fillText(line, (vW - textW) / 2, startSubY + idx * 23);
+    });
+  }
 
   // Gentle Step-by-Step waiting prompt when auto-paused at end of a step
   if (waitingForNextStep && sceneIndex + 1 < scenes.length) {
-    const hintText = "Step finished · Click Next Step →";
-    ctx.font = "600 12px Inter, system-ui, sans-serif";
+    const hintText = "Step finished · Tap Next Step →";
+    ctx.font = "600 12px Inter, system-ui, -apple-system, sans-serif";
     const hw = ctx.measureText(hintText).width + 20;
     ctx.fillStyle = accent;
     drawRoundedRect(ctx, vW - hw - 16, vH - subBarH - 34, hw, 26, 6);
@@ -1152,8 +1187,14 @@ export function StudyVideoPlayer({
   storyboard: StudyVideoStoryboard;
   videoLinks?: StudyVideoLink[];
 }) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const webglMountRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engine3dRef = useRef<Study3DViewportEngine | null>(null);
+  const isCompactViewportRef = useRef(
+    typeof window !== "undefined" ? window.innerWidth < 600 : false
+  );
+  const isExportingRef = useRef(false);
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsCacheRef = useRef<Map<number, string>>(new Map());
   const ttsPrefetchingRef = useRef<Set<number>>(new Set());
@@ -1192,6 +1233,8 @@ export function StudyVideoPlayer({
   );
   const [isTranslatingLang, setIsTranslatingLang] = useState(false);
   const [langError, setLangError] = useState<string | null>(null);
+  const [exportStatusMsg, setExportStatusMsg] = useState<string | null>(null);
+  const [has3dReady, setHas3dReady] = useState(false);
 
   const [renderMode, setRenderMode] = useState<"3d" | "2d">("3d");
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1218,6 +1261,7 @@ export function StudyVideoPlayer({
   stepByStepRef.current = stepByStep;
   const waitingForNextStepRef = useRef(waitingForNextStep);
   waitingForNextStepRef.current = waitingForNextStep;
+  isExportingRef.current = isExporting;
 
   const sceneElapsedRef = useRef(0);
   const globalTimeRef = useRef(0);
@@ -1244,6 +1288,7 @@ export function StudyVideoPlayer({
     setCustomLangInput(known ? "" : initLang);
     setIsTranslatingLang(false);
     setLangError(null);
+    setExportStatusMsg(null);
     setSceneIndex(0);
     sceneIndexRef.current = 0;
     sceneElapsedRef.current = 0;
@@ -1253,6 +1298,7 @@ export function StudyVideoPlayer({
 
   const scenes = activeStoryboard.scenes || [];
   const activeLanguage = activeStoryboard.language || activeLangLabel || "English";
+  const currentSceneObj = scenes[sceneIndex] || scenes[0];
 
   // Keep the 3D physical blueprint anchored to the original storyboard so language switches never reload WebGL!
   const resolvedBlueprint = useMemo<Study3DSceneBlueprint>(
@@ -1266,23 +1312,53 @@ export function StudyVideoPlayer({
     [storyboard.scene3d, storyboard.title, storyboard.subject, storyboard.themeColor]
   );
 
-  // Initialize dedicated offscreen 3D WebGL Physical Studio engine for the video player
+  // Mount the live 3D WebGL canvas DIRECTLY inside the DOM viewport so mobile iOS/Android GPUs render reliably!
   useEffect(() => {
+    const mountEl = webglMountRef.current;
+    const viewportEl = viewportRef.current;
+    if (!mountEl || !viewportEl) return;
+
     let engine: Study3DViewportEngine | null = null;
     try {
+      const rect = viewportEl.getBoundingClientRect();
+      const initW = Math.max(320, Math.round(rect.width || 640));
+      const initH = Math.max(180, Math.round(rect.height || Math.round((initW * 9) / 16)));
+      isCompactViewportRef.current = initW < 560;
+
       engine = new Study3DViewportEngine({
-        width: 960,
-        height: 540,
+        width: initW,
+        height: initH,
         interactive: false,
       });
+      engine.domElement.className = "w-full h-full block";
+      mountEl.innerHTML = "";
+      mountEl.appendChild(engine.domElement);
       engine.loadBlueprint(resolvedBlueprint);
+      engine.renderCinematicFrame(0, 0, 0.5, 0.033, isCompactViewportRef.current);
       engine3dRef.current = engine;
+      setHas3dReady(engine.isHealthy());
     } catch {
       engine3dRef.current = null;
+      setHas3dReady(false);
+      return;
     }
+
+    const ro = new ResizeObserver(() => {
+      if (!viewportRef.current || !engine3dRef.current || isExportingRef.current) return;
+      const r = viewportRef.current.getBoundingClientRect();
+      if (r.width > 20 && r.height > 20) {
+        isCompactViewportRef.current = r.width < 560;
+        engine3dRef.current.resize(Math.round(r.width), Math.round(r.height));
+      }
+    });
+    ro.observe(viewportEl);
+
     return () => {
+      ro.disconnect();
       engine?.dispose();
       engine3dRef.current = null;
+      setHas3dReady(false);
+      if (mountEl) mountEl.innerHTML = "";
     };
   }, [resolvedBlueprint]);
 
@@ -1703,7 +1779,7 @@ export function StudyVideoPlayer({
 
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext("2d");
-      if (ctx && scenes.length > 0) {
+      if (ctx && scenes.length > 0 && !isExportingRef.current) {
         const idx = sceneIndexRef.current;
         const baseDur = Math.max(8, Math.min(13, scenes[idx]?.durationSec || 9.5));
         const displayDur = baseDur / speed;
@@ -1711,16 +1787,22 @@ export function StudyVideoPlayer({
           ? Math.min(1, sceneElapsedRef.current / displayDur)
           : Math.max(0.65, Math.min(1, sceneElapsedRef.current / displayDur));
 
-        let webglCanvas: HTMLCanvasElement | null = null;
+        const compactMobile = isCompactViewportRef.current;
+        const live3dHealthy = Boolean(
+          renderModeRef.current === "3d" &&
+            engine3dRef.current &&
+            engine3dRef.current.isHealthy()
+        );
+
         let projectedLabels: Study3DProjectedLabel[] | undefined;
-        if (renderModeRef.current === "3d" && engine3dRef.current) {
+        if (live3dHealthy && engine3dRef.current) {
           engine3dRef.current.renderCinematicFrame(
             globalTimeRef.current,
             idx,
             progress,
-            dt
+            dt,
+            compactMobile
           );
-          webglCanvas = engine3dRef.current.domElement;
           projectedLabels = engine3dRef.current.getProjectedLabels(960, 540, idx);
         }
 
@@ -1730,9 +1812,13 @@ export function StudyVideoPlayer({
           idx,
           progress,
           globalTimeRef.current,
-          webglCanvas,
+          null,
           projectedLabels,
-          waitingForNextStepRef.current
+          waitingForNextStepRef.current,
+          {
+            transparentOverlay: live3dHealthy,
+            compactMobileHud: compactMobile,
+          }
         );
       }
 
@@ -1798,61 +1884,207 @@ export function StudyVideoPlayer({
     setIsPlaying(true);
   };
 
-  const handleDownloadWebm = async () => {
-    if (isExporting || scenes.length === 0) return;
+  const handleDownloadVideo = async () => {
+    if (isExporting || isTranslatingLang || scenes.length === 0) return;
+
+    const isMobileScreen =
+      typeof window !== "undefined" && window.innerWidth < 768;
+    const exportW = isMobileScreen ? 960 : 1280;
+    const exportH = isMobileScreen ? 540 : 720;
+
     const canvas = document.createElement("canvas");
-    canvas.width = 1280;
-    canvas.height = 720;
+    canvas.width = exportW;
+    canvas.height = exportH;
     const ctx = canvas.getContext("2d");
-    if (!ctx || typeof canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
+    if (
+      !ctx ||
+      typeof canvas.captureStream !== "function" ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      setExportStatusMsg(
+        "Direct video recording is not supported in this browser. Try Chrome, Edge, or Safari 16+."
+      );
       return;
     }
 
     setIsExporting(true);
+    isExportingRef.current = true;
     setExportPercent(2);
+    setExportStatusMsg(`Preparing ${activeLanguage} voice & 3D video…`);
     setIsPlaying(false);
     stopNarration();
 
-    let export3dEngine: Study3DViewportEngine | null = null;
+    let audioCtx: AudioContext | null = null;
+    const activeSources: AudioBufferSourceNode[] = [];
+    const prevEngine = engine3dRef.current;
+
     try {
-      if (renderModeRef.current === "3d") {
+      // 1. Fetch & decode real spoken narration audio in the selected world language for every scene
+      const sceneAudioBuffers: Array<AudioBuffer | null> = new Array(
+        scenes.length
+      ).fill(null);
+      let audioDest: MediaStreamAudioDestinationNode | null = null;
+
+      if (typeof navigator === "undefined" || navigator.onLine) {
         try {
-          export3dEngine = new Study3DViewportEngine({
-            width: 1280,
-            height: 720,
-            interactive: false,
-          });
-          export3dEngine.loadBlueprint(resolvedBlueprint);
+          const AudioCtxClass =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext })
+              .webkitAudioContext;
+          audioCtx = new AudioCtxClass();
+          if (audioCtx.state === "suspended") {
+            await audioCtx.resume().catch(() => {});
+          }
+          audioDest = audioCtx.createMediaStreamDestination();
+
+          for (let i = 0; i < scenes.length; i += 1) {
+            const sc = scenes[i];
+            if (!sc?.narration) continue;
+            setExportStatusMsg(
+              `Preparing ${activeLanguage} voice (${i + 1}/${scenes.length})…`
+            );
+            let b64 = ttsCacheRef.current.get(i) || "";
+            if (!b64) {
+              try {
+                const ac = new AbortController();
+                const tid = window.setTimeout(() => ac.abort(), 9000);
+                const res = await fetch("/api/tts", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  signal: ac.signal,
+                  body: JSON.stringify({
+                    text: sc.narration,
+                    voiceName: "Kore",
+                    role: "student",
+                    language: activeLanguage,
+                  }),
+                });
+                window.clearTimeout(tid);
+                if (res.ok) {
+                  const data = (await res.json()) as { audioBase64?: string };
+                  if (data.audioBase64) {
+                    b64 = data.audioBase64;
+                    ttsCacheRef.current.set(i, b64);
+                  }
+                }
+              } catch {
+                // continue gracefully if TTS for one scene times out
+              }
+            }
+            if (b64 && audioCtx) {
+              try {
+                const bin = atob(b64);
+                const bytes = new Uint8Array(bin.length);
+                for (let b = 0; b < bin.length; b += 1) {
+                  bytes[b] = bin.charCodeAt(b);
+                }
+                sceneAudioBuffers[i] = await audioCtx.decodeAudioData(
+                  bytes.buffer.slice(0)
+                );
+              } catch {
+                sceneAudioBuffers[i] = null;
+              }
+            }
+          }
         } catch {
-          export3dEngine = null;
+          audioDest = null;
         }
       }
 
-      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-        ? "video/webm;codecs=vp9"
-        : MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
-          ? "video/webm;codecs=vp8"
-          : "video/webm";
+      // 2. Reuse the already-mounted healthy 3D engine (prevents mobile WebGL OOM crashes!)
+      const useLiveEngineForExport = Boolean(
+        renderModeRef.current === "3d" && prevEngine && prevEngine.isHealthy()
+      );
+      if (useLiveEngineForExport && prevEngine) {
+        prevEngine.resize(exportW, exportH);
+      }
 
-      const stream = canvas.captureStream(30);
-      const recorder = new MediaRecorder(stream, {
-        mimeType,
-        videoBitsPerSecond: 3_800_000,
-      });
+      // 3. Pick the best mobile + desktop supported video container (MP4 on Safari/iOS, WebM on Chrome/Android)
+      const hasAudioTrack = Boolean(
+        audioDest && sceneAudioBuffers.some(Boolean)
+      );
+      const mimeCandidates = hasAudioTrack
+        ? [
+            "video/mp4;codecs=avc1,mp4a.40.2",
+            "video/mp4",
+            "video/webm;codecs=vp9,opus",
+            "video/webm;codecs=vp8,opus",
+            "video/webm",
+          ]
+        : [
+            "video/mp4;codecs=avc1",
+            "video/mp4",
+            "video/webm;codecs=vp9",
+            "video/webm;codecs=vp8",
+            "video/webm",
+          ];
+      const chosenMime =
+        mimeCandidates.find((m) => {
+          try {
+            return MediaRecorder.isTypeSupported(m);
+          } catch {
+            return false;
+          }
+        }) || "";
+
+      const videoStream = canvas.captureStream(isMobileScreen ? 24 : 30);
+      const combinedTracks: MediaStreamTrack[] = [
+        ...videoStream.getVideoTracks(),
+      ];
+      if (hasAudioTrack && audioDest) {
+        combinedTracks.push(...audioDest.stream.getAudioTracks());
+      }
+      const combinedStream = new MediaStream(combinedTracks);
+
+      const recorderOptions: MediaRecorderOptions = chosenMime
+        ? { mimeType: chosenMime, videoBitsPerSecond: isMobileScreen ? 2_400_000 : 3_600_000 }
+        : { videoBitsPerSecond: isMobileScreen ? 2_400_000 : 3_600_000 };
+      const recorder = new MediaRecorder(combinedStream, recorderOptions);
+      const finalMime = recorder.mimeType || chosenMime || "video/webm";
+      const fileExt = finalMime.includes("mp4") ? "mp4" : "webm";
+
       const chunks: Blob[] = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
-
       const donePromise = new Promise<Blob>((resolve) => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+        recorder.onstop = () => resolve(new Blob(chunks, { type: finalMime }));
       });
 
-      recorder.start();
+      // Compute exact scene timings matched to real spoken audio duration in the chosen language
+      const speed = playbackSpeedRef.current;
+      const baseSec = Math.round((7.5 / speed) * 10) / 10;
+      const sceneDurations = scenes.map((_, idx) => {
+        const buf = sceneAudioBuffers[idx];
+        if (buf && buf.duration > 0.5) {
+          return Math.max(baseSec, buf.duration / speed + 1.4);
+        }
+        return baseSec;
+      });
+      const sceneStarts: number[] = [];
+      let totalDuration = 0;
+      for (const dur of sceneDurations) {
+        sceneStarts.push(totalDuration);
+        totalDuration += dur;
+      }
 
-      // Calm student-friendly reading pace per exported scene (~8s per step)
-      const secPerScene = Math.round((8.0 / playbackSpeedRef.current) * 10) / 10;
-      const totalDuration = scenes.length * secPerScene;
+      setExportStatusMsg(`Recording 3D Video in ${activeLanguage}…`);
+      recorder.start(250);
+
+      // Schedule decoded audio clips onto the recording audio bus
+      if (hasAudioTrack && audioCtx && audioDest) {
+        const audioStartBase = audioCtx.currentTime + 0.08;
+        sceneAudioBuffers.forEach((buf, idx) => {
+          if (!buf || !audioCtx || !audioDest) return;
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.playbackRate.value = speed;
+          src.connect(audioDest);
+          src.start(audioStartBase + sceneStarts[idx]);
+          activeSources.push(src);
+        });
+      }
+
       const startTime = performance.now();
       let prevElapsed = 0;
 
@@ -1866,24 +2098,39 @@ export function StudyVideoPlayer({
             resolve();
             return;
           }
-          const idx = Math.min(scenes.length - 1, Math.floor(elapsed / secPerScene));
-          const progress = (elapsed - idx * secPerScene) / secPerScene;
-          let projectedLabels: Study3DProjectedLabel[] | undefined;
-          if (export3dEngine) {
-            export3dEngine.renderCinematicFrame(elapsed, idx, progress, stepDt);
-            projectedLabels = export3dEngine.getProjectedLabels(960, 540, idx);
+
+          let idx = 0;
+          for (let i = 0; i < sceneStarts.length; i += 1) {
+            if (elapsed >= sceneStarts[i]) idx = i;
           }
+          const progress = Math.min(
+            1,
+            Math.max(0, (elapsed - sceneStarts[idx]) / Math.max(0.5, sceneDurations[idx]))
+          );
+
+          let projectedLabels: Study3DProjectedLabel[] | undefined;
+          let glCanvas: HTMLCanvasElement | null = null;
+          if (useLiveEngineForExport && prevEngine && prevEngine.isHealthy()) {
+            prevEngine.renderCinematicFrame(elapsed, idx, progress, stepDt, false);
+            glCanvas = prevEngine.domElement;
+            projectedLabels = prevEngine.getProjectedLabels(960, 540, idx);
+          }
+
           drawStudyVideoFrame(
             ctx,
             activeStoryboard,
             idx,
             progress,
             elapsed,
-            export3dEngine?.domElement || null,
+            glCanvas,
             projectedLabels,
-            false
+            false,
+            { transparentOverlay: false, compactMobileHud: false }
           );
-          setExportPercent(Math.min(99, Math.round((elapsed / totalDuration) * 100)));
+
+          setExportPercent(
+            Math.min(99, Math.round((elapsed / Math.max(1, totalDuration)) * 100))
+          );
           window.requestAnimationFrame(renderStep);
         };
         window.requestAnimationFrame(renderStep);
@@ -1894,116 +2141,151 @@ export function StudyVideoPlayer({
       const url = URL.createObjectURL(videoBlob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${slugifyFilename(activeStoryboard.title, "3d-study-video")}-${slugifyFilename(activeLanguage, "lang")}-3d.webm`;
+      a.download = `${slugifyFilename(activeStoryboard.title, "3d-study-video")}-${slugifyFilename(activeLanguage, "lang")}-3d.${fileExt}`;
+      document.body.appendChild(a);
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setExportStatusMsg(`Downloaded 3D video in ${activeLanguage} (.${fileExt})!`);
+      window.setTimeout(() => setExportStatusMsg(null), 4000);
+    } catch {
+      setExportStatusMsg(
+        "Could not save video on this browser. Try playing in the app or switching to Chrome."
+      );
     } finally {
-      export3dEngine?.dispose();
+      activeSources.forEach((s) => {
+        try {
+          s.stop();
+        } catch {
+          // ignore
+        }
+      });
+      if (audioCtx) {
+        void audioCtx.close().catch(() => {});
+      }
+      // Restore live viewport WebGL dimensions cleanly
+      if (prevEngine && viewportRef.current) {
+        const r = viewportRef.current.getBoundingClientRect();
+        if (r.width > 20 && r.height > 20) {
+          prevEngine.resize(Math.round(r.width), Math.round(r.height));
+        }
+      }
+      isExportingRef.current = false;
       setIsExporting(false);
       setExportPercent(0);
     }
   };
 
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-950 overflow-hidden">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-900 border-b border-slate-800">
-        <div className="flex items-center gap-2 min-w-0">
+    <div className="rounded-xl border border-slate-200 bg-slate-950 overflow-hidden w-full min-w-0">
+      {/* Row 1: Compact Title + 3D / 2D Mode Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-3.5 py-2.5 bg-slate-900 border-b border-slate-800">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <Film className="h-4 w-4 text-sky-400 shrink-0" />
           <div className="min-w-0">
             <p className="text-xs font-semibold text-white truncate">
               {activeStoryboard.title}
             </p>
             <p className="text-[11px] text-slate-400 truncate">
-              {renderMode === "3d" ? "Physical 3D Explainer" : "2D Slide Lesson"} · {scenes.length} easy steps · {activeLanguage}
+              {renderMode === "3d" && has3dReady
+                ? "Physical 3D Explainer"
+                : "2D Slide Lesson"}{" "}
+              · {scenes.length} easy steps · {activeLanguage}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          {/* World Language Switcher inside 3D Video */}
-          <div
-            className="inline-flex items-center gap-1 rounded-md bg-slate-800 border border-slate-700 px-2 py-0.5"
-            title="Learn this exact 3D video lesson in any world language"
-          >
-            {isTranslatingLang ? (
-              <Loader2 className="h-3 w-3 text-sky-400 animate-spin shrink-0" />
-            ) : (
-              <Globe className="h-3 w-3 text-sky-400 shrink-0" />
-            )}
-            <select
-              aria-label="Choose 3D video explanation language"
-              value={selectedLangOption}
-              disabled={isTranslatingLang || isExporting}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSelectedLangOption(next);
-                if (next !== "__custom__") {
-                  void handleSwitchVideoLanguage(next);
-                }
-              }}
-              className="bg-slate-800 text-[11px] font-semibold text-slate-100 focus:outline-none max-w-[145px] sm:max-w-[175px] py-0.5 cursor-pointer disabled:opacity-60"
-            >
-              {WORLD_TRANSLATION_LANGUAGES.map((lang) => (
-                <option key={lang.id} value={lang.id} className="bg-slate-900 text-white">
-                  {lang.label}
-                </option>
-              ))}
-              <option value="__custom__" className="bg-slate-900 text-white">
-                Other Language (Type Any)...
-              </option>
-            </select>
-          </div>
 
-          <div className="inline-flex items-center rounded-md bg-slate-800 p-0.5">
-            <button
-              type="button"
-              onClick={() => setRenderMode("3d")}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
-                renderMode === "3d"
-                  ? "bg-sky-500 text-slate-950"
-                  : "text-slate-300 hover:text-white"
-              }`}
-            >
-              <Box className="h-3 w-3" />
-              <span>3D Physical</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setRenderMode("2d")}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
-                renderMode === "2d"
-                  ? "bg-blue-600 text-white"
-                  : "text-slate-300 hover:text-white"
-              }`}
-            >
-              <Layers className="h-3 w-3" />
-              <span>2D</span>
-            </button>
-          </div>
+        <div className="inline-flex items-center rounded-md bg-slate-800 p-0.5 shrink-0">
           <button
             type="button"
-            disabled={isExporting || isTranslatingLang}
-            onClick={() => void handleDownloadWebm()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            onClick={() => setRenderMode("3d")}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold transition-colors ${
+              renderMode === "3d"
+                ? "bg-sky-500 text-slate-950"
+                : "text-slate-300 hover:text-white"
+            }`}
           >
-            {isExporting ? (
-              <>
-                <Loader2 className="h-3 w-3 animate-spin" />
-                <span>Saving 3D {exportPercent}%…</span>
-              </>
-            ) : (
-              <>
-                <Download className="h-3 w-3" />
-                <span>Download 3D Video (.webm)</span>
-              </>
-            )}
+            <Box className="h-3 w-3" />
+            <span>3D Physical</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setRenderMode("2d")}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold transition-colors ${
+              renderMode === "2d"
+                ? "bg-blue-600 text-white"
+                : "text-slate-300 hover:text-white"
+            }`}
+          >
+            <Layers className="h-3 w-3" />
+            <span>2D</span>
           </button>
         </div>
       </div>
 
-      {/* Custom Any-World-Language Input Row or Translation Status */}
-      {(selectedLangOption === "__custom__" || isTranslatingLang || langError) && (
-        <div className="px-3.5 py-2 bg-slate-900/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+      {/* Row 2: Prominent Video & Download World-Language Bar (Always visible on mobile & desktop!) */}
+      <div className="px-3 sm:px-3.5 py-2.5 bg-slate-900/95 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-sky-300 shrink-0">
+            {isTranslatingLang ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Globe className="h-3.5 w-3.5" />
+            )}
+            <span>Language:</span>
+          </div>
+          <select
+            aria-label="Choose 3D video and download language"
+            value={selectedLangOption}
+            disabled={isTranslatingLang || isExporting}
+            onChange={(e) => {
+              const next = e.target.value;
+              setSelectedLangOption(next);
+              if (next !== "__custom__") {
+                void handleSwitchVideoLanguage(next);
+              }
+            }}
+            className="flex-1 min-w-0 sm:max-w-[240px] min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-semibold text-white focus:outline-none focus:border-sky-500 cursor-pointer disabled:opacity-60"
+          >
+            {WORLD_TRANSLATION_LANGUAGES.map((lang) => (
+              <option key={lang.id} value={lang.id} className="bg-slate-900 text-white">
+                {lang.label}
+              </option>
+            ))}
+            <option value="__custom__" className="bg-slate-900 text-white">
+              Other Language (Type Any)...
+            </option>
+          </select>
+        </div>
+
+        <button
+          type="button"
+          disabled={isExporting || isTranslatingLang}
+          onClick={() => void handleDownloadVideo()}
+          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 sm:py-1.5 min-h-[36px] rounded-lg text-xs font-semibold bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+        >
+          {isExporting ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>
+                Saving {activeLanguage} {exportPercent}%…
+              </span>
+            </>
+          ) : (
+            <>
+              <Download className="h-3.5 w-3.5" />
+              <span>Download Video ({activeLanguage})</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Custom Any-World-Language Input Row or Translation/Download Status */}
+      {(selectedLangOption === "__custom__" ||
+        isTranslatingLang ||
+        langError ||
+        exportStatusMsg) && (
+        <div className="px-3 sm:px-3.5 py-2 bg-slate-950 border-b border-slate-800 flex flex-col gap-2 text-xs">
           {selectedLangOption === "__custom__" && (
             <form
               onSubmit={(e) => {
@@ -2012,28 +2294,34 @@ export function StudyVideoPlayer({
                   void handleSwitchVideoLanguage(customLangInput.trim());
                 }
               }}
-              className="flex items-center gap-1.5 flex-1 min-w-[200px]"
+              className="flex items-center gap-1.5 w-full"
             >
               <input
                 type="text"
                 value={customLangInput}
                 onChange={(e) => setCustomLangInput(e.target.value)}
-                placeholder="Type any world language (e.g. Sambalpuri, Bhojpuri, Zulu, Irish, Kazakh)..."
-                className="flex-1 min-w-0 px-2.5 py-1 rounded bg-slate-800 border border-slate-700 text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-500"
+                placeholder="Type any world language (e.g. Sambalpuri, Bhojpuri, Zulu, Irish)..."
+                className="flex-1 min-w-0 px-2.5 py-1.5 min-h-[34px] rounded-lg bg-slate-800 border border-slate-700 text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-500"
               />
               <button
                 type="submit"
                 disabled={isTranslatingLang || !customLangInput.trim()}
-                className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold whitespace-nowrap"
+                className="px-3 py-1.5 min-h-[34px] rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-semibold whitespace-nowrap"
               >
-                Apply Language
+                Apply
               </button>
             </form>
           )}
           {isTranslatingLang && (
             <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              <span>Translating 3D lesson, subtitles &amp; voice…</span>
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              <span>Translating 3D video lesson, subtitles &amp; voice…</span>
+            </span>
+          )}
+          {exportStatusMsg && (
+            <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
+              {isExporting && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
+              <span>{exportStatusMsg}</span>
             </span>
           )}
           {langError && (
@@ -2042,13 +2330,25 @@ export function StudyVideoPlayer({
         </div>
       )}
 
-      {/* 16:9 3D Animated Documentary Viewport */}
-      <div className="relative bg-slate-950 cursor-pointer" onClick={handleTogglePlay}>
+      {/* 16:9 Live 3D Physical Viewport (Direct DOM-mounted WebGL + Transparent HUD Overlay) */}
+      <div
+        ref={viewportRef}
+        className="relative w-full aspect-video min-h-[210px] sm:min-h-[300px] bg-slate-950 cursor-pointer overflow-hidden"
+        onClick={handleTogglePlay}
+      >
+        {/* Direct GPU-mounted Three.js WebGL Stage (guarantees visibility on all iOS & Android phones!) */}
+        <div
+          ref={webglMountRef}
+          className={`absolute inset-0 w-full h-full ${
+            renderMode === "3d" && has3dReady ? "block" : "hidden"
+          }`}
+        />
+        {/* Transparent 2D Documentary HUD / Labels / 2D Fallback Layer */}
         <canvas
           ref={canvasRef}
           width={960}
           height={540}
-          className="w-full aspect-video block"
+          className="absolute inset-0 w-full h-full block pointer-events-none"
         />
         {!isPlaying && !isExporting && (
           <div className="absolute inset-0 flex items-center justify-center bg-slate-950/20 transition-colors hover:bg-slate-950/10">
@@ -2058,6 +2358,38 @@ export function StudyVideoPlayer({
           </div>
         )}
       </div>
+
+      {/* Mobile-Readable Lesson Explanation & Live Subtitle Panel (keeps mobile 3D viewport 100% clear & makes every word easy to read!) */}
+      {currentSceneObj && (
+        <div className="sm:hidden px-3.5 py-3 bg-slate-900 border-t border-slate-800 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+            <span className="text-sky-400">
+              STEP {sceneIndex + 1} OF {scenes.length} · {activeLanguage.toUpperCase()}
+            </span>
+          </div>
+          <p className="text-sm font-bold text-white leading-snug">
+            {currentSceneObj.heading}
+          </p>
+          {currentSceneObj.narration && (
+            <p className="text-xs text-slate-200 leading-relaxed bg-slate-950/75 border border-slate-800 rounded-lg px-3 py-2">
+              {currentSceneObj.narration}
+            </p>
+          )}
+          {currentSceneObj.bulletPoints && currentSceneObj.bulletPoints.length > 0 && (
+            <ul className="space-y-1 text-xs text-slate-300 pl-4 list-disc">
+              {currentSceneObj.bulletPoints.slice(0, 3).map((pt, i) => (
+                <li key={`${pt}-${i}`}>{pt}</li>
+              ))}
+            </ul>
+          )}
+          {currentSceneObj.keyFact && (
+            <div className="px-2.5 py-1.5 rounded-lg bg-sky-950/60 border border-sky-700/50 text-xs text-sky-100">
+              <span className="font-bold text-sky-300">Remember: </span>
+              {currentSceneObj.keyFact}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Student Pace, Step-by-Step & Chapter Controls */}
       <div className="px-3.5 py-2.5 bg-slate-900 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
