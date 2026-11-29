@@ -210,7 +210,7 @@ export function speakWithChunkedBrowserTts(options: {
       utter.lang = preferredVoice?.lang || targetLang;
       if (preferredVoice) utter.voice = preferredVoice;
       utter.volume = 1.0;
-      utter.rate = 0.98;
+      utter.rate = 1.03;
       utter.pitch = 1.0;
 
       utter.onend = () => {
@@ -233,12 +233,12 @@ export function speakWithChunkedBrowserTts(options: {
     };
 
     options.onStart?.();
-    // Brief delay after cancel() prevents Chrome/Android from silently dropping the first utterance
+    // Minimal 25ms delay after cancel() avoids Chrome drop bug while starting almost instantaneously
     window.setTimeout(() => {
       if (options.isStillCurrent()) {
         speakNext();
       }
-    }, 60);
+    }, 25);
     return true;
   } catch {
     return false;

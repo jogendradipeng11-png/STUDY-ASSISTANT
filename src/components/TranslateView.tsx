@@ -381,6 +381,45 @@ export function TranslateView({
           (l) => l.id.toLowerCase() === (targetLanguage || "").toLowerCase()
         )?.bcp47 || "en-IN";
 
+      // Instant live speaking (~25ms) in hands-free mode when browser speechSynthesis is available (zero 2-3s /api/tts wait)
+      if (
+        preserveKeepAlive &&
+        !inlineAudio?.base64 &&
+        typeof window !== "undefined" &&
+        "speechSynthesis" in window
+      ) {
+        window.clearTimeout(timeoutId);
+        if (audioElRef.current) {
+          audioElRef.current.onended = null;
+          audioElRef.current.onerror = null;
+          audioElRef.current.loop = false;
+          audioElRef.current.pause();
+        }
+        const spokeInstant = speakWithChunkedBrowserTts({
+          text,
+          bcp47,
+          isStillCurrent: () => playbackTokenRef.current === myToken,
+          onStart: () => {
+            setSpeakingEntryId(entryId);
+            setLoadingAudioId(null);
+            setIsJarvisSpeaking(true);
+          },
+          onEnd: () => {
+            setSpeakingEntryId(null);
+            setIsJarvisSpeaking(false);
+            notifyComplete();
+          },
+          onError: () => {
+            setSpeakingEntryId(null);
+            setIsJarvisSpeaking(false);
+            notifyComplete();
+          },
+        });
+        if (spokeInstant) {
+          return;
+        }
+      }
+
       try {
         let audioBase64 = inlineAudio?.base64 || "";
         let audioMimeType = inlineAudio?.mimeType || "audio/wav";
@@ -637,10 +676,10 @@ export function TranslateView({
     setHandsFreePhase("listening");
 
     const mic = new AlwaysOnSilentMic({
-      silenceMs: 640,
+      silenceMs: 420,
       maxUtteranceMs: 15000,
-      minSpeechMs: 220,
-      preRollMs: 550,
+      minSpeechMs: 200,
+      preRollMs: 450,
       baseThreshold: 0.016,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
@@ -712,7 +751,7 @@ export function TranslateView({
               sameLanguageAnswer: sameLangRef.current,
               recentContext,
               fastMode: true,
-              includeAudio: autoSpeakRef.current,
+              includeAudio: false,
               voiceName: profile.voiceName,
             }),
           });
@@ -814,7 +853,7 @@ export function TranslateView({
               newEntry.targetLanguage || myLangRef.current,
               true,
               () => {
-                resumeSilently(440);
+                resumeSilently(260);
               },
               inlineAudio
             );

@@ -489,7 +489,27 @@ export function LiveVoiceView({
         }
       };
 
-      // If Gemini TTS recently hit quota, immediately use free browser voice with zero delay
+      // Instant zero-latency playback (~25ms) via native browser speech synthesis so Jarvis speaks immediately after listening
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        const startedInstant = speakWithChunkedBrowserTts({
+          text: clean,
+          bcp47,
+          isStillCurrent: isCurrent,
+          onStart: () => {
+            if (!isCurrent()) return;
+            setIsJarvisSpeaking(true);
+            setHandsFreePhase("speaking");
+            setAudioLevel(0.42);
+          },
+          onEnd: finish,
+          onError: finish,
+        });
+        if (startedInstant) {
+          return;
+        }
+      }
+
+      // Fallback to /api/tts only if browser speechSynthesis is unavailable
       if (Date.now() < ttsCooldownUntilRef.current) {
         speakFreeBrowserVoice();
         return;
@@ -674,7 +694,7 @@ export function LiveVoiceView({
           isBusyTurnRef.current = false;
           if (handsFreeActiveRef.current) {
             setHandsFreePhase("listening");
-            alwaysOnMicRef.current?.suppressForMs(450);
+            alwaysOnMicRef.current?.suppressForMs(260);
             alwaysOnMicRef.current?.setPaused(isMutedRef.current);
           }
         });
@@ -723,10 +743,10 @@ export function LiveVoiceView({
     setLiveInterimText("");
 
     const mic = new AlwaysOnSilentMic({
-      silenceMs: 760,
+      silenceMs: 460,
       maxUtteranceMs: 16000,
-      minSpeechMs: 240,
-      preRollMs: 550,
+      minSpeechMs: 200,
+      preRollMs: 450,
       baseThreshold: 0.017,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;

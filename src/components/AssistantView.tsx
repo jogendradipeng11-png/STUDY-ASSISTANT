@@ -823,8 +823,14 @@ export function AssistantView({
     setLoadingTtsId(messageId);
     setErrorMsg(null);
 
-    // Offline or recent Gemini TTS quota cooldown -> immediate free browser voice playback (zero delay)
+    // Instant voice playback (~25ms) for automatic quick spoken replies after asking, or when offline / in TTS cooldown
+    const canInstantBrowserSpeak =
+      preserveKeepAlive &&
+      typeof window !== "undefined" &&
+      "speechSynthesis" in window;
+
     if (
+      canInstantBrowserSpeak ||
       (typeof navigator !== "undefined" && !navigator.onLine) ||
       Date.now() < ttsCooldownUntilRef.current
     ) {
@@ -836,10 +842,13 @@ export function AssistantView({
         audioElRef.current.pause();
       }
       const ok = speakWithBrowserFallback(messageId, text, myToken);
-      if (!ok) {
-        setLoadingTtsId(null);
+      if (ok) {
+        return;
       }
-      return;
+      if (!canInstantBrowserSpeak) {
+        setLoadingTtsId(null);
+        return;
+      }
     }
 
     try {
@@ -1894,15 +1903,15 @@ export function AssistantView({
             }
           }
           if (
-            (heardSpeech && now - lastSpeechAt >= 1500) ||
-            now - startedAt >= 22000
+            (heardSpeech && now - lastSpeechAt >= 750) ||
+            now - startedAt >= 20000
           ) {
             cleanupMicVad();
             if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
               mediaRecorderRef.current.stop();
             }
           }
-        }, 90);
+        }, 60);
       } catch {
         // Manual tap-to-stop still works seamlessly
       }

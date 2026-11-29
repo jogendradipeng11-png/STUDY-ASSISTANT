@@ -131,8 +131,8 @@ const NVIDIA_MATH_FALLBACKS = [
 ];
 
 const GROQ_MODELS = [
-  "llama-3.3-70b-versatile",
   "llama-3.1-8b-instant",
+  "llama-3.3-70b-versatile",
   "meta-llama/llama-4-scout-17b-16e-instruct",
   "qwen/qwen3-32b",
 ];
@@ -958,6 +958,8 @@ export class LlmGateway {
       try {
         if (candidate.provider === "gemini") {
           const ai = getAiClient();
+          const geminiTimeoutMs =
+            speedMode === "fast" && plan.length > attempts ? 4800 : 18000;
           const config: Record<string, unknown> = {
             ...(request.systemInstruction
               ? { systemInstruction: request.systemInstruction }
@@ -965,7 +967,9 @@ export class LlmGateway {
             ...(candidate.model === "gemini-4-hydrogen"
               ? { thinkingConfig: { thinkingLevel } }
               : {}),
+            ...(request.maxTokens ? { maxOutputTokens: request.maxTokens } : {}),
             ...(request.useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+            abortSignal: AbortSignal.timeout(geminiTimeoutMs),
           };
 
           const response = await ai.models.generateContent({
@@ -1134,6 +1138,8 @@ export class LlmGateway {
       try {
         if (candidate.provider === "gemini") {
           const ai = getAiClient();
+          const geminiStreamTimeoutMs =
+            speedMode === "fast" && plan.length > attempts ? 5500 : 20000;
           const config: Record<string, unknown> = {
             ...(request.systemInstruction
               ? { systemInstruction: request.systemInstruction }
@@ -1141,7 +1147,9 @@ export class LlmGateway {
             ...(candidate.model === "gemini-4-hydrogen"
               ? { thinkingConfig: { thinkingLevel } }
               : {}),
+            ...(request.maxTokens ? { maxOutputTokens: request.maxTokens } : {}),
             ...(request.useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+            abortSignal: AbortSignal.timeout(geminiStreamTimeoutMs),
           };
 
           const streamResponse = await ai.models.generateContentStream({

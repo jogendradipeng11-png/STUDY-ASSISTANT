@@ -340,7 +340,7 @@ async function startServer() {
       language
     );
     const spokenGuidance = spokenMode
-      ? "\n\nHUMAN VOICE CONVERSATION MODE ACTIVE: Your reply will be spoken aloud automatically like a real, caring human friend and mentor talking face-to-face. Use natural everyday phrasing, smooth conversational transitions, and warm human rhythm. Avoid reading out raw markdown symbols, long URLs, or stiff robotic bullet formatting; keep everyday replies warm, clear, and easy to listen to even with the phone screen locked."
+      ? "\n\nFAST HUMAN VOICE CONVERSATION MODE ACTIVE: Your reply will be spoken aloud immediately. Answer quickly and directly in 2 to 3 crisp, natural spoken sentences (around 25 to 60 words) unless the user specifically asks for a long detailed explanation. Avoid raw markdown symbols, long URLs, or stiff bullet lists."
       : "";
     const liveSearchGuidance = effectiveUseSearch
       ? `\n\nLIVE WEB DATA ACCESS ENABLED (Current UTC time: ${new Date().toUTCString()}): Use Google Search grounding to answer questions about live news, sports scores, weather, current events, prices, or any real-time information accurately and up-to-date. Mention dates/scores clearly when relevant.`
@@ -376,6 +376,11 @@ async function startServer() {
         speedMode: safeSpeedMode,
         engine: safeEngine,
         useSearch: effectiveUseSearch,
+        maxTokens: spokenMode
+          ? safeSpeedMode === "fast"
+            ? 220
+            : 520
+          : undefined,
         allowFailoverFromPreferred: safeEngine !== "local-server",
       };
 
@@ -583,20 +588,62 @@ async function startServer() {
     }
   });
 
-  // Shared multi-provider audio transcription helper (Gemini -> Groq Whisper -> OpenAI Whisper)
+  // Shared multi-provider ultra-fast audio transcription helper (Groq Whisper fast-path -> Gemini MINIMAL -> OpenAI Whisper)
   const transcribeAudioWithFallback = async (
     audioBase64: string,
     mimeType = "audio/wav"
   ): Promise<{ transcript: string; model?: string }> => {
     const transcribePrompt =
-      "Automatically detect the spoken language (any world language, regional Indian language, or mixed-language speech like Hinglish) and transcribe this audio accurately in its natural script without translating. Return ONLY the clean transcribed text without extra commentary. If the audio contains only silence, breathing, or background noise with no clear human speech, return an empty string.";
+      "Detect the spoken language and transcribe this audio accurately in its natural script without translating. Return ONLY the clean spoken words, or an empty string if only silence/noise.";
 
     let lastErr: unknown = null;
 
+    const audioBuf = Buffer.from(audioBase64, "base64");
+    const ext = mimeType.includes("mp4")
+      ? "m4a"
+      : mimeType.includes("wav")
+        ? "wav"
+        : "webm";
+
+    // Fast path 1: Groq Whisper (~200-350ms latency) when configured
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (groqKey && !llmGateway.isModelCoolingDown("groq-transcribe", "whisper-large-v3-turbo")) {
+      try {
+        const form = new FormData();
+        form.append(
+          "file",
+          new Blob([audioBuf], { type: mimeType }),
+          `voice.${ext}`
+        );
+        form.append("model", "whisper-large-v3-turbo");
+        form.append("response_format", "json");
+
+        const groqRes = await fetch(
+          "https://api.groq.com/openai/v1/audio/transcriptions",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${groqKey}` },
+            body: form,
+            signal: AbortSignal.timeout(3500),
+          }
+        );
+        if (groqRes.ok) {
+          const groqData = (await groqRes.json()) as { text?: string };
+          const transcript = (groqData.text || "").trim();
+          return { transcript, model: "groq-whisper-large-v3-turbo" };
+        }
+        markModelCooldown("groq-transcribe", "whisper-large-v3-turbo", groqRes.status === 401 || groqRes.status === 403 ? 15 * 60 * 1000 : 60 * 1000);
+      } catch (groqErr) {
+        markModelCooldown("groq-transcribe", "whisper-large-v3-turbo", 45 * 1000);
+        lastErr = groqErr;
+      }
+    }
+
+    // Fast path 2: Gemini audio models with MINIMAL thinking + tight 4.5s timeout so a slow model never stalls
     if (hasGeminiKey()) {
       const ai = getAiClient();
       const geminiTranscribeModels = orderByCooldown(
-        ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
+        ["gemini-3.1-flash-lite", "gemini-3.5-transcribe", "gemini-4-hydrogen"],
         (model) => ({ provider: "gemini-transcribe", model })
       );
 
@@ -615,6 +662,13 @@ async function startServer() {
                 { text: transcribePrompt },
               ],
             },
+            config: {
+              ...(model !== "gemini-3.5-transcribe"
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : {}),
+              maxOutputTokens: 160,
+              abortSignal: AbortSignal.timeout(4500),
+            },
           });
 
           const transcript = (response.text || "").trim();
@@ -630,47 +684,9 @@ async function startServer() {
       }
     }
 
-    const audioBuf = Buffer.from(audioBase64, "base64");
-    const ext = mimeType.includes("mp4")
-      ? "m4a"
-      : mimeType.includes("wav")
-        ? "wav"
-        : "webm";
-
-    // Groq Whisper fast fallback
-    const groqKey = process.env.GROQ_API_KEY?.trim();
-    if (groqKey) {
-      try {
-        const form = new FormData();
-        form.append(
-          "file",
-          new Blob([audioBuf], { type: mimeType }),
-          `voice.${ext}`
-        );
-        form.append("model", "whisper-large-v3-turbo");
-        form.append("response_format", "json");
-
-        const groqRes = await fetch(
-          "https://api.groq.com/openai/v1/audio/transcriptions",
-          {
-            method: "POST",
-            headers: { Authorization: `Bearer ${groqKey}` },
-            body: form,
-          }
-        );
-        if (groqRes.ok) {
-          const groqData = (await groqRes.json()) as { text?: string };
-          const transcript = (groqData.text || "").trim();
-          return { transcript, model: "groq-whisper-large-v3-turbo" };
-        }
-      } catch (groqErr) {
-        lastErr = groqErr;
-      }
-    }
-
-    // OpenAI Whisper fallback
+    // Fast path 3: OpenAI Whisper fallback
     const openAiKey = process.env.OPENAI_API_KEY?.trim();
-    if (openAiKey) {
+    if (openAiKey && !llmGateway.isModelCoolingDown("openai-transcribe", "gpt-4o-mini-transcribe")) {
       try {
         const form = new FormData();
         form.append(
@@ -687,6 +703,7 @@ async function startServer() {
             method: "POST",
             headers: { Authorization: `Bearer ${openAiKey}` },
             body: form,
+            signal: AbortSignal.timeout(4000),
           }
         );
         if (oaRes.ok) {
@@ -694,6 +711,7 @@ async function startServer() {
           const transcript = (oaData.text || "").trim();
           return { transcript, model: "openai-gpt-4o-mini-transcribe" };
         }
+        markModelCooldown("openai-transcribe", "gpt-4o-mini-transcribe", oaRes.status === 401 || oaRes.status === 403 ? 15 * 60 * 1000 : 60 * 1000);
       } catch (oaErr) {
         lastErr = oaErr;
       }
