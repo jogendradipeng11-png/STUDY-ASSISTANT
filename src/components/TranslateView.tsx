@@ -1220,11 +1220,11 @@ export function TranslateView({
             return;
           }
 
-          if (msg.type === "error") {
+          if (msg.type === "fallback_handsfree" || msg.type === "error") {
             // Automatically fall back to Turbo Hands-Free VAD instead of stopping the conversation!
             if (wsRef.current === ws) {
               activateHandsFreeFallback(
-                "Switched automatically to Fast Hands-Free Interpreter — keep speaking naturally without interruption."
+                "Fast Hands-Free Interpreter active — keep speaking naturally without interruption."
               );
             }
             return;

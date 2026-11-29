@@ -40,6 +40,7 @@ type FallbackProviderId =
   | "cerebras"
   | "mistral"
   | "openai"
+  | "free-cloud"
   | "local";
 
 interface ModelCandidate {
@@ -85,26 +86,35 @@ const NVIDIA_MATH_FALLBACKS = [
   "nvidia/nemotron-3.5-bolt-e4b",
 ];
 
-// Optional additional single-key OpenAI-compatible providers (activated automatically if key is set)
+// Active high-speed OpenAI-compatible cloud providers (activated automatically when keys exist in env)
 const GROQ_MODELS = [
   "llama-3.3-70b-versatile",
   "llama-3.1-8b-instant",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
   "qwen/qwen3-32b",
-  "gemma2-9b-it",
 ];
 
 const OPENROUTER_MODELS = [
+  "openrouter/free",
   "meta-llama/llama-3.3-70b-instruct:free",
   "google/gemma-3-27b-it:free",
   "mistralai/mistral-small-3.1-24b-instruct:free",
-  "qwen/qwen-2.5-72b-instruct:free",
+  "qwen/qwen3-next-80b-a3b-instruct:free",
 ];
 
 const CEREBRAS_MODELS = ["llama-3.3-70b", "llama3.1-8b"];
 
-const MISTRAL_MODELS = ["mistral-small-latest", "open-mistral-nemo"];
+const MISTRAL_MODELS = [
+  "mistral-small-latest",
+  "open-mistral-nemo",
+  "mistral-medium-latest",
+];
 
-const OPENAI_MODELS = ["gpt-4o-mini"];
+const OPENAI_MODELS = ["gpt-4o-mini", "gpt-4.1-mini"];
+
+// Zero-key unlimited free public cloud AI safety net (Pollinations OpenAI-compatible gateway)
+const FREE_CLOUD_API_URL = "https://text.pollinations.ai/openai";
+const FREE_CLOUD_MODELS = ["openai", "mistral", "llama", "deepseek"];
 
 const LOCAL_LLM_DEFAULT_MODELS = [
   "llama3.2",
@@ -114,8 +124,23 @@ const LOCAL_LLM_DEFAULT_MODELS = [
   "phi4-mini",
 ];
 
-// Per-model smart cooldown cache so rate-limited or retired models are skipped immediately
+// Per-model and per-provider smart cooldown cache so rate-limited, auth-failed, or retired models are skipped immediately
 const modelCooldownUntil = new Map<string, number>();
+const providerAuthCooldownUntil = new Map<string, number>();
+
+function isProviderAuthCoolingDown(provider: string): boolean {
+  const until = providerAuthCooldownUntil.get(provider);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    providerAuthCooldownUntil.delete(provider);
+    return false;
+  }
+  return true;
+}
+
+function markProviderAuthCooldown(provider: string, ms = 15 * 60 * 1000): void {
+  providerAuthCooldownUntil.set(provider, Date.now() + ms);
+}
 
 function getCooldownKey(provider: string, model: string): string {
   return `${provider}:${model}`;
@@ -273,71 +298,81 @@ function getFallbackPoolCandidates(
   speedMode: "fast" | "detailed" = "fast",
   providerFilter?: FallbackProviderId
 ): ModelCandidate[] {
-  const candidates: ModelCandidate[] = [];
+  const buckets: ModelCandidate[][] = [];
 
-  const addProvider = (
+  const addProviderBucket = (
     provider: FallbackProviderId,
     providerLabel: string,
     apiUrl: string,
     apiKey: string | undefined,
     models: string[],
-    extraHeaders?: Record<string, string>
+    extraHeaders?: Record<string, string>,
+    allowKeyless = false
   ) => {
     if (providerFilter && providerFilter !== provider) return;
-    const key = apiKey?.trim();
-    if (!key) return;
-    for (const model of models) {
-      candidates.push({
+    if (!providerFilter && isProviderAuthCoolingDown(provider)) return;
+    const key = apiKey?.trim() || "";
+    if (!allowKeyless && !key) return;
+    const uniqueModels = Array.from(new Set(models.filter(Boolean)));
+    if (uniqueModels.length === 0) return;
+    const orderedModels = orderByCooldown(uniqueModels, (model) => ({
+      provider,
+      model,
+    }));
+    buckets.push(
+      orderedModels.map((model) => ({
         provider,
         providerLabel,
         apiUrl,
         apiKey: key,
         model,
         extraHeaders,
-      });
-    }
+      }))
+    );
   };
 
-  addProvider(
-    "nvidia",
-    "NVIDIA NIM",
-    NVIDIA_API_URL,
-    process.env.NVIDIA_API_KEY,
-    getNvidiaCandidateModels(speedMode)
-  );
-  addProvider(
+  // Ordered by speed & free-tier reliability; interleaved round-robin below when providerFilter is omitted
+  addProviderBucket(
     "groq",
     "Groq",
     "https://api.groq.com/openai/v1/chat/completions",
     process.env.GROQ_API_KEY,
     [...parseEnvModelList(process.env.GROQ_MODELS), ...GROQ_MODELS]
   );
-  addProvider(
+  addProviderBucket(
+    "nvidia",
+    "NVIDIA NIM",
+    NVIDIA_API_URL,
+    process.env.NVIDIA_API_KEY,
+    getNvidiaCandidateModels(speedMode)
+  );
+  addProviderBucket(
+    "mistral",
+    "Mistral AI",
+    "https://api.mistral.ai/v1/chat/completions",
+    process.env.MISTRAL_API_KEY,
+    [...parseEnvModelList(process.env.MISTRAL_MODELS), ...MISTRAL_MODELS]
+  );
+  addProviderBucket(
     "openrouter",
     "OpenRouter",
     "https://openrouter.ai/api/v1/chat/completions",
     process.env.OPENROUTER_API_KEY,
     [...parseEnvModelList(process.env.OPENROUTER_MODELS), ...OPENROUTER_MODELS],
     {
-      "HTTP-Referer": process.env.APP_URL?.trim() || "https://study-assistant-0fvk.onrender.com",
+      "HTTP-Referer":
+        process.env.APP_URL?.trim() || "https://study-assistant-0fvk.onrender.com",
       "X-Title": "Jogi Jarvis",
     }
   );
-  addProvider(
+  addProviderBucket(
     "cerebras",
     "Cerebras",
     "https://api.cerebras.ai/v1/chat/completions",
     process.env.CEREBRAS_API_KEY,
     [...parseEnvModelList(process.env.CEREBRAS_MODELS), ...CEREBRAS_MODELS]
   );
-  addProvider(
-    "mistral",
-    "Mistral",
-    "https://api.mistral.ai/v1/chat/completions",
-    process.env.MISTRAL_API_KEY,
-    [...parseEnvModelList(process.env.MISTRAL_MODELS), ...MISTRAL_MODELS]
-  );
-  addProvider(
+  addProviderBucket(
     "openai",
     "OpenAI",
     "https://api.openai.com/v1/chat/completions",
@@ -347,52 +382,114 @@ function getFallbackPoolCandidates(
 
   const localChatUrl = getLocalLlmChatUrl();
   if (localChatUrl) {
-    addProvider(
+    addProviderBucket(
       "local",
       "Local LLM Server",
       localChatUrl,
       process.env.LOCAL_LLM_API_KEY?.trim() || "local",
-      getLocalLlmModels()
+      getLocalLlmModels(),
+      undefined,
+      true
     );
   }
 
-  // Deduplicate by provider+model
+  // Interleave keyed providers round-robin so a slow/rate-limited provider fails over to a DIFFERENT provider immediately
+  const interleaved: ModelCandidate[] = [];
+  const maxLen = buckets.reduce((max, b) => Math.max(max, b.length), 0);
+  for (let i = 0; i < maxLen; i += 1) {
+    for (const bucket of buckets) {
+      if (i < bucket.length) {
+        interleaved.push(bucket[i]);
+      }
+    }
+  }
+
+  // Always include Zero-Key Unlimited Free Cloud AI as direct option or final cloud safety net
+  const freeCloudModels = orderByCooldown(FREE_CLOUD_MODELS, (model) => ({
+    provider: "free-cloud",
+    model,
+  })).map<ModelCandidate>((model) => ({
+    provider: "free-cloud",
+    providerLabel: "Free Cloud AI",
+    apiUrl: FREE_CLOUD_API_URL,
+    apiKey: "",
+    model,
+  }));
+
+  if (providerFilter === "free-cloud") {
+    return freeCloudModels;
+  }
+
+  const combined = providerFilter ? interleaved : [...interleaved, ...freeCloudModels];
   const unique = Array.from(
-    new Map(candidates.map((c) => [`${c.provider}:${c.model}`, c])).values()
+    new Map(combined.map((c) => [`${c.provider}:${c.model}`, c])).values()
   );
   return orderByCooldown(unique, (c) => ({ provider: c.provider, model: c.model }));
 }
 
 function hasAnyFallbackProvider(): boolean {
-  return (
-    hasNvidiaKey() ||
-    hasGroqKey() ||
-    hasOpenRouterKey() ||
-    hasCerebrasKey() ||
-    hasMistralKey() ||
-    hasOpenAiKey() ||
-    hasLocalLlmServer()
-  );
+  // Always true thanks to the built-in zero-key Unlimited Free Cloud AI safety net
+  return true;
 }
 
 function getProviderSummary() {
+  const groqCount = hasGroqKey()
+    ? Array.from(new Set([...parseEnvModelList(process.env.GROQ_MODELS), ...GROQ_MODELS])).length
+    : 0;
+  const nvidiaCount = hasNvidiaKey() ? getNvidiaCandidateModels("fast").length : 0;
+  const mistralCount = hasMistralKey()
+    ? Array.from(new Set([...parseEnvModelList(process.env.MISTRAL_MODELS), ...MISTRAL_MODELS])).length
+    : 0;
+  const openRouterCount = hasOpenRouterKey()
+    ? Array.from(new Set([...parseEnvModelList(process.env.OPENROUTER_MODELS), ...OPENROUTER_MODELS])).length
+    : 0;
+  const cerebrasCount = hasCerebrasKey()
+    ? Array.from(new Set([...parseEnvModelList(process.env.CEREBRAS_MODELS), ...CEREBRAS_MODELS])).length
+    : 0;
+  const openAiCount = hasOpenAiKey()
+    ? Array.from(new Set([...parseEnvModelList(process.env.OPENAI_MODELS), ...OPENAI_MODELS])).length
+    : 0;
+  const freeCloudCount = FREE_CLOUD_MODELS.length;
+
   const extraProviders: string[] = [];
-  if (hasNvidiaKey()) extraProviders.push("NVIDIA NIM");
   if (hasGroqKey()) extraProviders.push("Groq");
+  if (hasNvidiaKey()) extraProviders.push("NVIDIA NIM");
+  if (hasMistralKey()) extraProviders.push("Mistral AI");
   if (hasOpenRouterKey()) extraProviders.push("OpenRouter");
   if (hasCerebrasKey()) extraProviders.push("Cerebras");
-  if (hasMistralKey()) extraProviders.push("Mistral");
   if (hasOpenAiKey()) extraProviders.push("OpenAI");
+  extraProviders.push("Free Cloud AI (Unlimited)");
   if (hasLocalLlmServer()) extraProviders.push("Local LLM Server");
 
   const geminiCount = hasGeminiKey() ? GEMINI_TEXT_MODELS.length : 0;
-  const fallbackCount = getFallbackPoolCandidates("fast").length;
+  const fallbackCount =
+    groqCount +
+    nvidiaCount +
+    mistralCount +
+    openRouterCount +
+    cerebrasCount +
+    openAiCount +
+    freeCloudCount +
+    (hasLocalLlmServer() ? getLocalLlmModels().length : 0);
 
   return {
     geminiConfigured: hasGeminiKey(),
+    groqConfigured: hasGroqKey(),
+    groqModelCount: groqCount,
     nvidiaConfigured: hasNvidiaKey(),
+    nvidiaModelCount: nvidiaCount,
+    mistralConfigured: hasMistralKey(),
+    mistralModelCount: mistralCount,
+    openRouterConfigured: hasOpenRouterKey(),
+    openRouterModelCount: openRouterCount,
+    cerebrasConfigured: hasCerebrasKey(),
+    cerebrasModelCount: cerebrasCount,
+    openAiConfigured: hasOpenAiKey(),
+    openAiModelCount: openAiCount,
+    freeCloudConfigured: true,
+    freeCloudModelCount: freeCloudCount,
     localServerConfigured: hasLocalLlmServer(),
-    fallbackPoolConfigured: hasAnyFallbackProvider(),
+    fallbackPoolConfigured: true,
     extraProviders,
     totalActiveModels: geminiCount + fallbackCount,
     nvidiaModel: getNvidiaModel("fast"),
@@ -527,7 +624,15 @@ async function fetchOpenAiCandidate(
 ): Promise<globalThis.Response> {
   const sendAuth =
     Boolean(candidate.apiKey) &&
+    candidate.provider !== "free-cloud" &&
     !(candidate.provider === "local" && candidate.apiKey === "local");
+
+  const timeoutMs =
+    candidate.provider === "local"
+      ? 45000
+      : candidate.provider === "free-cloud"
+        ? 22000
+        : 14000;
 
   return fetch(candidate.apiUrl, {
     method: "POST",
@@ -538,7 +643,7 @@ async function fetchOpenAiCandidate(
       ...(candidate.extraHeaders || {}),
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(candidate.provider === "local" ? 45000 : 15000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
@@ -554,7 +659,7 @@ async function callFallbackPoolChat(
   const candidates = getFallbackPoolCandidates(speedMode, options?.providerFilter);
   if (candidates.length === 0) {
     throw new Error(
-      "No fallback AI provider key is configured. Add NVIDIA_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY) in Settings > Secrets."
+      "No fallback AI provider is currently available."
     );
   }
 
@@ -575,8 +680,11 @@ async function callFallbackPoolChat(
         lastError = new Error(
           `${candidate.providerLabel} (${candidate.model}) error (${response.status}): ${errText.slice(0, 220) || response.statusText}`
         );
-        if (response.status === 401 || response.status === 403) {
+        if (response.status === 401 || response.status === 402 || response.status === 403) {
           authFailedProviders.add(candidate.provider);
+          if (candidate.provider !== "free-cloud") {
+            markProviderAuthCooldown(candidate.provider, 15 * 60 * 1000);
+          }
           continue;
         }
         markModelCooldown(
@@ -623,7 +731,7 @@ async function streamFallbackPoolChat(
   const candidates = getFallbackPoolCandidates(speedMode, providerFilter);
   if (candidates.length === 0) {
     throw new Error(
-      "No fallback AI provider key is configured. Add NVIDIA_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY) in Settings > Secrets."
+      "No fallback AI provider is currently available."
     );
   }
 
@@ -635,10 +743,12 @@ async function streamFallbackPoolChat(
 
     let emittedAnyText = false;
     try {
+      // For zero-key free-cloud gateway, use reliable non-stream JSON and emit immediately as SSE
+      const useStreamingRequest = candidate.provider !== "free-cloud";
       const upstream = await fetchOpenAiCandidate(
         candidate,
-        buildOpenAiRequestBody(candidate, messages, speedMode, true),
-        "text/event-stream"
+        buildOpenAiRequestBody(candidate, messages, speedMode, useStreamingRequest),
+        useStreamingRequest ? "text/event-stream" : "application/json"
       );
 
       if (!upstream.ok || !upstream.body) {
@@ -646,14 +756,47 @@ async function streamFallbackPoolChat(
         lastError = new Error(
           `${candidate.providerLabel} (${candidate.model}) error (${upstream.status}): ${errText.slice(0, 220) || upstream.statusText}`
         );
-        if (upstream.status === 401 || upstream.status === 403) {
+        if (upstream.status === 401 || upstream.status === 402 || upstream.status === 403) {
           authFailedProviders.add(candidate.provider);
+          if (candidate.provider !== "free-cloud") {
+            markProviderAuthCooldown(candidate.provider, 15 * 60 * 1000);
+          }
           continue;
         }
         markModelCooldown(
           candidate.provider,
           candidate.model,
           getCooldownMsForError(lastError, upstream.status)
+        );
+        continue;
+      }
+
+      const contentType = upstream.headers.get("content-type") || "";
+      if (!useStreamingRequest || contentType.includes("application/json")) {
+        const data = (await upstream.json()) as {
+          choices?: Array<{ message?: { content?: string | null } }>;
+        };
+        const fullText = stripThinkingTags(data.choices?.[0]?.message?.content || "");
+        if (fullText) {
+          res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+          res.setHeader("Cache-Control", "no-cache, no-transform");
+          res.setHeader("Connection", "keep-alive");
+          res.flushHeaders?.();
+          res.write(`data: ${JSON.stringify({ delta: fullText })}\n\n`);
+          res.write(
+            `data: ${JSON.stringify({
+              done: true,
+              sources: [],
+              provider: candidate.provider,
+              model: candidate.model,
+            })}\n\n`
+          );
+          res.end();
+          return;
+        }
+        markModelCooldown(candidate.provider, candidate.model, 45 * 1000);
+        lastError = new Error(
+          `${candidate.providerLabel} model ${candidate.model} returned an empty response.`
         );
         continue;
       }
@@ -1044,7 +1187,17 @@ async function startServer() {
       language?: string;
       speedMode?: "fast" | "detailed";
       stream?: boolean;
-      engine?: "auto" | "gemini" | "nvidia" | "local-server";
+      engine?:
+        | "auto"
+        | "gemini"
+        | "groq"
+        | "nvidia"
+        | "mistral"
+        | "openrouter"
+        | "cerebras"
+        | "openai"
+        | "free-cloud"
+        | "local-server";
       spokenMode?: boolean;
     };
 
@@ -1052,10 +1205,35 @@ async function startServer() {
       return res.status(400).json({ error: "Please provide a message to Jogi Jarvis." });
     }
 
-    const safeEngine: "auto" | "gemini" | "nvidia" | "local-server" =
-      engine === "gemini" || engine === "nvidia" || engine === "local-server"
-        ? engine
-        : "auto";
+    type ChatEngineOption =
+      | "auto"
+      | "gemini"
+      | "groq"
+      | "nvidia"
+      | "mistral"
+      | "openrouter"
+      | "cerebras"
+      | "openai"
+      | "free-cloud"
+      | "local-server";
+
+    const allowedEngines = new Set<ChatEngineOption>([
+      "auto",
+      "gemini",
+      "groq",
+      "nvidia",
+      "mistral",
+      "openrouter",
+      "cerebras",
+      "openai",
+      "free-cloud",
+      "local-server",
+    ]);
+    const safeEngine: ChatEngineOption = allowedEngines.has(
+      engine as ChatEngineOption
+    )
+      ? (engine as ChatEngineOption)
+      : "auto";
     const safeSpeedMode: "fast" | "detailed" =
       speedMode === "detailed" ? "detailed" : "fast";
 
@@ -1140,7 +1318,7 @@ async function startServer() {
         if (!hasLocalLlmServer()) {
           return res.status(400).json({
             error:
-              "LOCAL_LLM_URL is not configured yet. Add your Ollama or LM Studio URL in Settings > Secrets, or choose Local AI (Unlimited · On-Device) in the Engine selector.",
+              "LOCAL_LLM_URL is not configured yet. Add your Ollama or LM Studio URL in Settings > Secrets, or choose Free Cloud AI / Local AI in the Engine selector.",
           });
         }
         if (hasImage) {
@@ -1153,25 +1331,41 @@ async function startServer() {
         return;
       }
 
-      // Explicit NVIDIA NIM selection (cascades across 12 NVIDIA NIM models)
-      if (safeEngine === "nvidia") {
-        if (!hasNvidiaKey()) {
-          return res.status(400).json({
-            error:
-              "NVIDIA_API_KEY is not configured yet. Add your NVIDIA key in Settings > Secrets.",
-          });
-        }
+      // Explicit non-Gemini cloud provider selection (with automatic uninterrupted fallback to remaining cloud pool + Free Cloud AI on rate limit/error)
+      const directCloudProviders: FallbackProviderId[] = [
+        "groq",
+        "nvidia",
+        "mistral",
+        "openrouter",
+        "cerebras",
+        "openai",
+        "free-cloud",
+      ];
+      if (directCloudProviders.includes(safeEngine as FallbackProviderId)) {
+        const chosenProvider = safeEngine as FallbackProviderId;
         if (hasImage) {
           return res.status(400).json({
             error:
               "Homework photo reading uses Gemini vision. Switch Engine to Auto or Gemini to analyze images.",
           });
         }
-        await respondWithFallbackPool("nvidia");
-        return;
+        try {
+          await respondWithFallbackPool(chosenProvider);
+          return;
+        } catch (chosenErr) {
+          if (res.headersSent || chosenProvider === "free-cloud") {
+            throw chosenErr;
+          }
+          console.warn(
+            `[Chat] Preferred provider ${chosenProvider} failed, seamlessly failing over to cloud pool:`,
+            chosenErr instanceof Error ? chosenErr.message : chosenErr
+          );
+          await respondWithFallbackPool();
+          return;
+        }
       }
 
-      // Auto mode when Gemini key is absent but fallback providers are configured (text-only)
+      // Auto mode when Gemini key is absent (text-only): immediately use multi-provider cloud pool + Free Cloud AI
       if (safeEngine === "auto" && !hasGeminiKey() && hasAnyFallbackProvider() && !hasImage) {
         await respondWithFallbackPool();
         return;
@@ -1289,7 +1483,7 @@ async function startServer() {
           }
         }
 
-        if (safeEngine === "auto" && hasAnyFallbackProvider() && !hasImage) {
+        if ((safeEngine === "auto" || safeEngine === "gemini") && hasAnyFallbackProvider() && !hasImage) {
           await respondWithFallbackPool();
           return;
         }
@@ -1336,7 +1530,7 @@ async function startServer() {
         }
       }
 
-      if (safeEngine === "auto" && hasAnyFallbackProvider() && !hasImage) {
+      if ((safeEngine === "auto" || safeEngine === "gemini") && hasAnyFallbackProvider() && !hasImage) {
         await respondWithFallbackPool();
         return;
       }
@@ -1530,7 +1724,7 @@ async function startServer() {
     }
   });
 
-  // 2. Audio Transcription Endpoint (gemini-3.5-transcribe)
+  // 2. Audio Transcription Endpoint (multi-model free fallback: gemini-3.5-transcribe -> gemini-3.1-flash-lite -> gemini-4-hydrogen -> Groq Whisper)
   app.post("/api/transcribe", async (req, res) => {
     try {
       const { audioBase64, mimeType = "audio/webm" } = req.body as {
@@ -1542,26 +1736,91 @@ async function startServer() {
         return res.status(400).json({ error: "No audio data provided." });
       }
 
-      const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: audioBase64,
-              },
-            },
-            {
-              text: "Automatically detect the spoken language (any world language, regional Indian language, or mixed-language speech like Hinglish) and transcribe this audio accurately in its natural script without translating. Return only the clean transcribed text without extra commentary.",
-            },
-          ],
-        },
-      });
+      const transcribePrompt =
+        "Automatically detect the spoken language (any world language, regional Indian language, or mixed-language speech like Hinglish) and transcribe this audio accurately in its natural script without translating. Return only the clean transcribed text without extra commentary.";
 
-      const transcript = (response.text || "").trim();
-      return res.json({ transcript });
+      let lastErr: unknown = null;
+
+      if (hasGeminiKey()) {
+        const ai = getAiClient();
+        const geminiTranscribeModels = orderByCooldown(
+          ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
+          (model) => ({ provider: "gemini-transcribe", model })
+        );
+
+        for (const model of geminiTranscribeModels) {
+          try {
+            const response = await ai.models.generateContent({
+              model,
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType,
+                      data: audioBase64,
+                    },
+                  },
+                  { text: transcribePrompt },
+                ],
+              },
+            });
+
+            const transcript = (response.text || "").trim();
+            if (transcript) {
+              return res.json({ transcript, model });
+            }
+          } catch (err) {
+            markModelCooldown(
+              "gemini-transcribe",
+              model,
+              getCooldownMsForError(err)
+            );
+            lastErr = err;
+          }
+        }
+      }
+
+      // Optional Groq Whisper free-tier fallback when GROQ_API_KEY is configured
+      const groqKey = process.env.GROQ_API_KEY?.trim();
+      if (groqKey) {
+        try {
+          const audioBuf = Buffer.from(audioBase64, "base64");
+          const ext = mimeType.includes("mp4")
+            ? "m4a"
+            : mimeType.includes("wav")
+              ? "wav"
+              : "webm";
+          const form = new FormData();
+          form.append(
+            "file",
+            new Blob([audioBuf], { type: mimeType }),
+            `voice.${ext}`
+          );
+          form.append("model", "whisper-large-v3-turbo");
+          form.append("response_format", "json");
+
+          const groqRes = await fetch(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            {
+              method: "POST",
+              headers: { Authorization: `Bearer ${groqKey}` },
+              body: form,
+            }
+          );
+          if (groqRes.ok) {
+            const groqData = (await groqRes.json()) as { text?: string };
+            const transcript = (groqData.text || "").trim();
+            if (transcript) {
+              return res.json({ transcript, model: "groq-whisper-large-v3-turbo" });
+            }
+          }
+        } catch (groqErr) {
+          lastErr = groqErr;
+        }
+      }
+
+      if (lastErr) throw lastErr;
+      return res.json({ transcript: "" });
     } catch (err) {
       const formatted = formatApiError(err);
       return res.status(formatted.status).json({ error: formatted.message });
@@ -3963,6 +4222,48 @@ async function startServer() {
             liveSession = null;
           }
 
+          // If Gemini Live is missing a key or currently cooling down from a quota/1011 error,
+          // immediately switch the client into Free Hands-Free Live Voice mode with zero errors.
+          if (!hasGeminiKey() || isModelCoolingDown("gemini-live", "gemini-3.8-live")) {
+            sendSafe({
+              type: "fallback_handsfree",
+              reason: "Free Hands-Free Live Voice mode active.",
+            });
+            return;
+          }
+
+          const isLiveQuotaOrUnavailableError = (
+            rawText: string,
+            closeCode?: number
+          ): boolean => {
+            if (closeCode === 1011 || closeCode === 1008 || closeCode === 1013) {
+              return true;
+            }
+            return /quota|resource_exhausted|429|billing|exceeded|plan|rate.?limit|not.?found|unavailable|permission/i.test(
+              rawText
+            );
+          };
+
+          let switchedToFallback = false;
+          const triggerHandsFreeFallback = (rawReason: string) => {
+            if (switchedToFallback || isClosing) return;
+            switchedToFallback = true;
+            markModelCooldown("gemini-live", "gemini-3.8-live", 15 * 60 * 1000);
+            if (liveSession) {
+              try {
+                liveSession.close();
+              } catch {
+                // ignore
+              }
+              liveSession = null;
+            }
+            console.warn("[Live API] Switching client to Free Hands-Free Voice:", rawReason);
+            sendSafe({
+              type: "fallback_handsfree",
+              reason: "Switched automatically to Free Hands-Free Live Voice mode.",
+            });
+          };
+
           const ai = getLiveAiClient();
           const allowedVoices = new Set(["Puck", "Charon", "Kore", "Fenrir", "Zephyr"]);
           const safeVoice =
@@ -4025,6 +4326,7 @@ async function startServer() {
               // Wait until ai.live.connect resolves (setupComplete) before notifying client
             },
             onmessage: (message: LiveServerMessage) => {
+              if (switchedToFallback) return;
               const content = message.serverContent;
               if (!content) return;
 
@@ -4071,6 +4373,10 @@ async function startServer() {
                     ev?.message ||
                     "Live voice connection encountered an error.";
               console.error("[Live API error]", rawErr, e);
+              if (isLiveQuotaOrUnavailableError(rawErr)) {
+                triggerHandsFreeFallback(rawErr);
+                return;
+              }
               const formatted = formatApiError(new Error(rawErr));
               sendSafe({ type: "error", message: formatted.message });
             },
@@ -4079,12 +4385,20 @@ async function startServer() {
               if (ev?.reason) {
                 console.error("[Live API close]", ev.code, ev.reason);
               }
-              if (!isClosing) {
-                if (ev?.code && ev.code !== 1000 && ev.reason) {
-                  sendSafe({
-                    type: "error",
-                    message: `Live voice closed (${ev.code}): ${ev.reason}`,
-                  });
+              if (!isClosing && !switchedToFallback) {
+                const reasonText = ev?.reason || "";
+                if (
+                  ev?.code &&
+                  ev.code !== 1000 &&
+                  isLiveQuotaOrUnavailableError(reasonText, ev.code)
+                ) {
+                  triggerHandsFreeFallback(
+                    `code=${ev.code} reason=${reasonText || "upstream close"}`
+                  );
+                } else if (ev?.code && ev.code !== 1000 && reasonText) {
+                  triggerHandsFreeFallback(
+                    `code=${ev.code} reason=${reasonText}`
+                  );
                 } else {
                   sendSafe({ type: "closed" });
                 }
@@ -4104,36 +4418,53 @@ async function startServer() {
             systemInstruction,
           };
 
-          if (isInterpreter) {
-            liveSession = await ai.live.connect({
-              model: "gemini-3.8-live",
-              config: baseLiveConfig,
-              callbacks: liveCallbacks,
-            });
-          } else {
-            try {
-              liveSession = await ai.live.connect({
-                model: "gemini-3.8-live",
-                config: {
-                  ...baseLiveConfig,
-                  tools: [{ googleSearch: {} }],
-                },
-                callbacks: liveCallbacks,
-              });
-            } catch (liveWithSearchErr) {
-              console.warn(
-                "[Live API] Retrying without googleSearch tool:",
-                liveWithSearchErr instanceof Error
-                  ? liveWithSearchErr.message
-                  : liveWithSearchErr
-              );
+          try {
+            if (isInterpreter) {
               liveSession = await ai.live.connect({
                 model: "gemini-3.8-live",
                 config: baseLiveConfig,
                 callbacks: liveCallbacks,
               });
+            } else {
+              try {
+                liveSession = await ai.live.connect({
+                  model: "gemini-3.8-live",
+                  config: {
+                    ...baseLiveConfig,
+                    tools: [{ googleSearch: {} }],
+                  },
+                  callbacks: liveCallbacks,
+                });
+              } catch (liveWithSearchErr) {
+                const errText =
+                  liveWithSearchErr instanceof Error
+                    ? liveWithSearchErr.message
+                    : String(liveWithSearchErr);
+                if (isLiveQuotaOrUnavailableError(errText)) {
+                  triggerHandsFreeFallback(errText);
+                  return;
+                }
+                console.warn(
+                  "[Live API] Retrying without googleSearch tool:",
+                  errText
+                );
+                liveSession = await ai.live.connect({
+                  model: "gemini-3.8-live",
+                  config: baseLiveConfig,
+                  callbacks: liveCallbacks,
+                });
+              }
             }
+          } catch (connectErr) {
+            const errText =
+              connectErr instanceof Error
+                ? connectErr.message
+                : String(connectErr);
+            triggerHandsFreeFallback(errText);
+            return;
           }
+
+          if (switchedToFallback) return;
 
           // Session is now assigned and setupComplete has finished
           sendSafe({ type: "ready", voiceName: safeVoice });

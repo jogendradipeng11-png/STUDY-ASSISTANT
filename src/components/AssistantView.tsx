@@ -103,7 +103,18 @@ import {
   StudyVideoPlayer,
 } from "./StudyMediaCards";
 
-type AiEngine = "auto" | "local-browser" | "gemini" | "nvidia" | "local-server";
+type AiEngine =
+  | "auto"
+  | "free-cloud"
+  | "local-browser"
+  | "gemini"
+  | "groq"
+  | "nvidia"
+  | "mistral"
+  | "openrouter"
+  | "cerebras"
+  | "openai"
+  | "local-server";
 type ComposerMode = "chat" | "search" | "picture" | "video";
 
 function detectStudyMediaIntent(
@@ -211,9 +222,15 @@ export function AssistantView({
       const saved = localStorage.getItem("jogi_jarvis_engine_v1");
       if (
         saved === "auto" ||
+        saved === "free-cloud" ||
         saved === "local-browser" ||
         saved === "gemini" ||
+        saved === "groq" ||
         saved === "nvidia" ||
+        saved === "mistral" ||
+        saved === "openrouter" ||
+        saved === "cerebras" ||
+        saved === "openai" ||
         saved === "local-server"
       ) {
         return saved;
@@ -223,10 +240,26 @@ export function AssistantView({
     }
     return "auto";
   });
-  const [nvidiaAvailable, setNvidiaAvailable] = useState(false);
-  const [localServerAvailable, setLocalServerAvailable] = useState(false);
-  const [fallbackPoolAvailable, setFallbackPoolAvailable] = useState(false);
-  const [totalActiveModels, setTotalActiveModels] = useState(2);
+  const [providerInfo, setProviderInfo] = useState({
+    gemini: true,
+    groq: false,
+    groqCount: 0,
+    nvidia: false,
+    nvidiaCount: 0,
+    mistral: false,
+    mistralCount: 0,
+    openRouter: false,
+    openRouterCount: 0,
+    cerebras: false,
+    cerebrasCount: 0,
+    openAi: false,
+    openAiCount: 0,
+    freeCloud: true,
+    freeCloudCount: 4,
+    localServer: false,
+  });
+  const [fallbackPoolAvailable, setFallbackPoolAvailable] = useState(true);
+  const [totalActiveModels, setTotalActiveModels] = useState(6);
   const [localModelKey, setLocalModelKey] = useState<string>(() => {
     try {
       const saved = localStorage.getItem("jogi_jarvis_local_model_v1");
@@ -396,23 +429,57 @@ export function AssistantView({
       .then(
         (
           data: {
+            geminiConfigured?: boolean;
+            groqConfigured?: boolean;
+            groqModelCount?: number;
             nvidiaConfigured?: boolean;
+            nvidiaModelCount?: number;
+            mistralConfigured?: boolean;
+            mistralModelCount?: number;
+            openRouterConfigured?: boolean;
+            openRouterModelCount?: number;
+            cerebrasConfigured?: boolean;
+            cerebrasModelCount?: number;
+            openAiConfigured?: boolean;
+            openAiModelCount?: number;
+            freeCloudConfigured?: boolean;
+            freeCloudModelCount?: number;
             localServerConfigured?: boolean;
             fallbackPoolConfigured?: boolean;
             totalActiveModels?: number;
           } | null
         ) => {
           if (!cancelled && data) {
-            const hasNvidia = Boolean(data.nvidiaConfigured);
-            const hasLocalSrv = Boolean(data.localServerConfigured);
-            setNvidiaAvailable(hasNvidia);
-            setLocalServerAvailable(hasLocalSrv);
+            const nextInfo = {
+              gemini: Boolean(data.geminiConfigured),
+              groq: Boolean(data.groqConfigured),
+              groqCount: data.groqModelCount || 0,
+              nvidia: Boolean(data.nvidiaConfigured),
+              nvidiaCount: data.nvidiaModelCount || 0,
+              mistral: Boolean(data.mistralConfigured),
+              mistralCount: data.mistralModelCount || 0,
+              openRouter: Boolean(data.openRouterConfigured),
+              openRouterCount: data.openRouterModelCount || 0,
+              cerebras: Boolean(data.cerebrasConfigured),
+              cerebrasCount: data.cerebrasModelCount || 0,
+              openAi: Boolean(data.openAiConfigured),
+              openAiCount: data.openAiModelCount || 0,
+              freeCloud: data.freeCloudConfigured !== false,
+              freeCloudCount: data.freeCloudModelCount || 4,
+              localServer: Boolean(data.localServerConfigured),
+            };
+            setProviderInfo(nextInfo);
             setFallbackPoolAvailable(
-              Boolean(data.fallbackPoolConfigured || hasNvidia)
+              Boolean(data.fallbackPoolConfigured || nextInfo.freeCloud || nextInfo.nvidia)
             );
             setEngine((prev) => {
-              if (prev === "nvidia" && !hasNvidia) return "auto";
-              if (prev === "local-server" && !hasLocalSrv) return "auto";
+              if (prev === "groq" && !nextInfo.groq) return "auto";
+              if (prev === "nvidia" && !nextInfo.nvidia) return "auto";
+              if (prev === "mistral" && !nextInfo.mistral) return "auto";
+              if (prev === "openrouter" && !nextInfo.openRouter) return "auto";
+              if (prev === "cerebras" && !nextInfo.cerebras) return "auto";
+              if (prev === "openai" && !nextInfo.openAi) return "auto";
+              if (prev === "local-server" && !nextInfo.localServer) return "auto";
               return prev;
             });
             if (typeof data.totalActiveModels === "number" && data.totalActiveModels > 0) {
@@ -1949,11 +2016,13 @@ export function AssistantView({
 
           <label
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 transition-colors ${
-              engine === "local-browser" || engine === "local-server"
+              engine === "local-browser" ||
+              engine === "local-server" ||
+              engine === "free-cloud"
                 ? "bg-emerald-50 border-emerald-300 text-emerald-900"
                 : "bg-white border-slate-200 text-slate-700"
             }`}
-            title="Choose AI Engine — use Local AI (On-Device) for unlimited chats with zero API quota"
+            title="Choose AI Engine — Auto cascades seamlessly across all configured cloud models plus Free Cloud AI (Unlimited)"
           >
             <Cpu className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
             <select
@@ -1967,12 +2036,46 @@ export function AssistantView({
                   ? `Auto (${totalActiveModels} Cloud Models)`
                   : "Auto (Cloud)"}
               </option>
-              <option value="local-browser">Local AI (Unlimited · On-Device)</option>
-              <option value="gemini">Gemini Cloud</option>
-              {nvidiaAvailable && (
-                <option value="nvidia">NVIDIA NIM (12 Models)</option>
+              {providerInfo.freeCloud && (
+                <option value="free-cloud">
+                  Free Cloud AI (Unlimited · {providerInfo.freeCloudCount} Models)
+                </option>
               )}
-              {localServerAvailable && (
+              <option value="local-browser">Local AI (Unlimited · On-Device)</option>
+              {providerInfo.gemini && (
+                <option value="gemini">Gemini Cloud</option>
+              )}
+              {providerInfo.groq && (
+                <option value="groq">
+                  Groq Ultra-Fast ({providerInfo.groqCount} Models)
+                </option>
+              )}
+              {providerInfo.nvidia && (
+                <option value="nvidia">
+                  NVIDIA NIM ({providerInfo.nvidiaCount} Models)
+                </option>
+              )}
+              {providerInfo.mistral && (
+                <option value="mistral">
+                  Mistral AI ({providerInfo.mistralCount} Models)
+                </option>
+              )}
+              {providerInfo.openRouter && (
+                <option value="openrouter">
+                  OpenRouter ({providerInfo.openRouterCount} Free Models)
+                </option>
+              )}
+              {providerInfo.cerebras && (
+                <option value="cerebras">
+                  Cerebras ({providerInfo.cerebrasCount} Models)
+                </option>
+              )}
+              {providerInfo.openAi && (
+                <option value="openai">
+                  OpenAI ({providerInfo.openAiCount} Models)
+                </option>
+              )}
+              {providerInfo.localServer && (
                 <option value="local-server">Local Server (Ollama / LM Studio)</option>
               )}
             </select>

@@ -21,12 +21,25 @@ import type {
   StudyNote,
   VoiceName,
 } from "../types";
-import { VOICE_OPTIONS } from "../data/defaults";
+import { VOICE_OPTIONS, WORLD_TRANSLATION_LANGUAGES } from "../data/defaults";
 import {
   blobToBase64,
   float32ToPcm16Base64,
   LiveAudioPlayer,
 } from "../utils/audio";
+import {
+  base64ToAudioBlobUrl,
+  playAudioBlobReliably,
+  requestAudioWakeLock,
+  speakWithChunkedBrowserTts,
+  unlockBrowserSpeech,
+  updateJarvisMediaSession,
+  type WakeLockHandle,
+} from "../utils/backgroundAudio";
+import {
+  generateLocalLlmPrompt,
+  getReadyLocalModelKey,
+} from "../utils/localLlm";
 import { exportStudyNotesToPdf } from "../utils/pdfExport";
 import { formatShortDate } from "../utils/storage";
 import { LanguagePicker } from "./LanguagePicker";
@@ -43,8 +56,74 @@ interface LiveVoiceViewProps {
 }
 
 type LiveStatus = "idle" | "connecting" | "connected" | "error";
-type VoiceTransport = "live-ws" | "turn-https";
+type VoiceTransport = "live-ws" | "handsfree-free" | "turn-https";
 type LiveSessionMode = "interactive" | "listen-only";
+type HandsFreePhase = "listening" | "hearing" | "thinking" | "speaking";
+
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
+}
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: BrowserSpeechRecognitionResult;
+  };
+}
+
+interface BrowserSpeechRecognitionErrorEvent {
+  error: string;
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onstart: (() => void) | null;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((ev: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getBrowserSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    SpeechRecognition?: BrowserSpeechRecognitionCtor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+function resolveLanguageBcp47(language: string): string {
+  const clean = (language || "").trim();
+  if (!clean || clean.toLowerCase() === "auto-detect") {
+    if (typeof navigator !== "undefined" && navigator.language) {
+      return navigator.language;
+    }
+    return "en-IN";
+  }
+  const lower = clean.toLowerCase();
+  const matched = WORLD_TRANSLATION_LANGUAGES.find(
+    (l) =>
+      l.id.toLowerCase() === lower ||
+      l.label.toLowerCase().includes(lower) ||
+      lower.includes(l.id.toLowerCase())
+  );
+  return matched?.bcp47 || "en-IN";
+}
 
 const CASUAL_FILLER_REGEX =
   /^(hi+|hey+|hello+|ok+|okay|yes|yeah|yep|no|nope|hmm+|uh+|um+|thanks|thank you|got it|sure|alright|good morning|good evening|good night|bye|goodbye|wait|hold on|one second|can you hear me|hello jarvis|hey jarvis|hi jarvis|jogi jarvis)[.!?,\s]*$/i;
@@ -110,9 +189,12 @@ export function LiveVoiceView({
   const [textNudge, setTextNudge] = useState("");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
-  // Turn-by-turn HTTPS fallback & Listen-Only capture voice state
+  // Turn-by-turn HTTPS fallback, Free Hands-Free & Listen-Only capture voice state
   const [isTurnRecording, setIsTurnRecording] = useState(false);
   const [isTurnProcessing, setIsTurnProcessing] = useState(false);
+  const [handsFreePhase, setHandsFreePhase] =
+    useState<HandsFreePhase>("listening");
+  const [liveInterimText, setLiveInterimText] = useState("");
 
   // Notes generation + direct PDF/Print + Listen to Revision playback
   const [isGeneratingNote, setIsGeneratingNote] = useState(false);
@@ -122,7 +204,7 @@ export function LiveVoiceView({
   const savedNoteSignatureRef = useRef("");
   const sessionPointsAwardedRef = useRef(false);
 
-  // Refs to avoid stale closures inside audio/WebSocket callbacks
+  // Refs to avoid stale closures inside audio/WebSocket/SpeechRecognition callbacks
   const wsRef = useRef<WebSocket | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
@@ -131,12 +213,26 @@ export function LiveVoiceView({
   const fallbackRecorderRef = useRef<MediaRecorder | null>(null);
   const fallbackChunksRef = useRef<Blob[]>([]);
   const fallbackAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const activeAudioBlobUrlRef = useRef<string | null>(null);
   const revisionAudioElRef = useRef<HTMLAudioElement | null>(null);
   const fallbackHistoryRef = useRef<
     Array<{ role: "user" | "assistant"; content: string }>
   >([]);
   const isMutedRef = useRef(false);
   const sessionModeRef = useRef<LiveSessionMode>("interactive");
+  const handsFreeActiveRef = useRef(false);
+  const handsFreeEngineRef = useRef<"speech-rec" | "vad">("speech-rec");
+  const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
+  const vadCtxRef = useRef<AudioContext | null>(null);
+  const vadIntervalRef = useRef<number | null>(null);
+  const vadRecorderRef = useRef<MediaRecorder | null>(null);
+  const vadChunksRef = useRef<Blob[]>([]);
+  const vadForceSendRef = useRef(false);
+  const handsFreeRestartTimerRef = useRef<number | null>(null);
+  const speakTokenRef = useRef(0);
+  const ttsCooldownUntilRef = useRef(0);
+  const isBusyTurnRef = useRef(false);
+  const wakeLockRef = useRef<WakeLockHandle | null>(null);
   const micLevelRef = useRef(0);
   const rafRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -234,22 +330,96 @@ export function LiveVoiceView({
   }, []);
 
   const stopRevisionPlayback = useCallback(() => {
+    speakTokenRef.current += 1;
     if (revisionAudioElRef.current) {
       revisionAudioElRef.current.pause();
       revisionAudioElRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
     }
     setIsPlayingRevision(false);
   }, []);
 
   const stopFallbackPlayback = useCallback(() => {
+    speakTokenRef.current += 1;
     if (fallbackAudioElRef.current) {
-      fallbackAudioElRef.current.pause();
-      fallbackAudioElRef.current = null;
+      fallbackAudioElRef.current.onended = null;
+      fallbackAudioElRef.current.onerror = null;
+      try {
+        fallbackAudioElRef.current.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (activeAudioBlobUrlRef.current) {
+      URL.revokeObjectURL(activeAudioBlobUrlRef.current);
+      activeAudioBlobUrlRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
     }
     setIsJarvisSpeaking(false);
   }, []);
 
+  const stopHandsFreeListenersOnly = useCallback(() => {
+    if (handsFreeRestartTimerRef.current !== null) {
+      window.clearTimeout(handsFreeRestartTimerRef.current);
+      handsFreeRestartTimerRef.current = null;
+    }
+    if (speechRecRef.current) {
+      const rec = speechRecRef.current;
+      speechRecRef.current = null;
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // ignore
+      }
+    }
+    if (vadIntervalRef.current !== null) {
+      window.clearInterval(vadIntervalRef.current);
+      vadIntervalRef.current = null;
+    }
+    if (vadRecorderRef.current && vadRecorderRef.current.state !== "inactive") {
+      const rec = vadRecorderRef.current;
+      vadRecorderRef.current = null;
+      rec.onstop = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    setLiveInterimText("");
+  }, []);
+
   const stopSession = useCallback(() => {
+    handsFreeActiveRef.current = false;
+    isBusyTurnRef.current = false;
+    stopHandsFreeListenersOnly();
+
+    if (vadCtxRef.current) {
+      void vadCtxRef.current.close().catch(() => {});
+      vadCtxRef.current = null;
+    }
+    if (wakeLockRef.current) {
+      void wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+    updateJarvisMediaSession({ title: "", playbackState: "none" });
+
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -305,17 +475,143 @@ export function LiveVoiceView({
 
     micLevelRef.current = 0;
     setAudioLevel(0);
+    setLiveInterimText("");
+    setHandsFreePhase("listening");
     setIsTurnRecording(false);
     setIsTurnProcessing(false);
     setIsJarvisSpeaking(false);
     setStatus("idle");
-  }, [stopFallbackPlayback, stopRevisionPlayback]);
+  }, [stopFallbackPlayback, stopHandsFreeListenersOnly, stopRevisionPlayback]);
 
-  // Runs a spoken or typed turn over HTTPS (/api/chat + /api/tts) when WebSockets are blocked
+  // Ref to start/resume the hands-free listener loop without circular hook deps
+  const resumeHandsFreeRef = useRef<(delayMs?: number) => void>(() => {});
+
+  // Speaks Jarvis's reply aloud via Gemini TTS (with instant 100% free Browser Speech fallback on quota/error)
+  const speakJarvisReply = useCallback(
+    async (replyText: string, onFinished?: () => void) => {
+      const clean = replyText.trim();
+      if (!clean) {
+        onFinished?.();
+        return;
+      }
+
+      stopFallbackPlayback();
+      const myToken = speakTokenRef.current;
+      const isCurrent = () => speakTokenRef.current === myToken;
+      const bcp47 = resolveLanguageBcp47(activeLanguage);
+
+      const finish = () => {
+        if (!isCurrent()) return;
+        setIsJarvisSpeaking(false);
+        setAudioLevel(0);
+        onFinished?.();
+      };
+
+      const speakFreeBrowserVoice = () => {
+        if (!isCurrent()) return;
+        const started = speakWithChunkedBrowserTts({
+          text: clean,
+          bcp47,
+          isStillCurrent: isCurrent,
+          onStart: () => {
+            if (!isCurrent()) return;
+            setIsJarvisSpeaking(true);
+            setHandsFreePhase("speaking");
+            setAudioLevel(0.42);
+          },
+          onEnd: finish,
+          onError: finish,
+        });
+        if (!started) {
+          finish();
+        }
+      };
+
+      // If Gemini TTS recently hit quota, immediately use free browser voice with zero delay
+      if (Date.now() < ttsCooldownUntilRef.current) {
+        speakFreeBrowserVoice();
+        return;
+      }
+
+      try {
+        const ttsRes = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: clean,
+            voiceName: selectedVoice,
+            role: profile.role,
+            language: activeLanguage,
+            conversational: true,
+          }),
+        });
+
+        if (!isCurrent()) return;
+
+        if (!ttsRes.ok) {
+          if (ttsRes.status === 429 || ttsRes.status === 402 || ttsRes.status === 403) {
+            ttsCooldownUntilRef.current = Date.now() + 10 * 60 * 1000;
+          }
+          speakFreeBrowserVoice();
+          return;
+        }
+
+        const ttsData = (await ttsRes.json()) as {
+          audioBase64?: string;
+          mimeType?: string;
+        };
+
+        if (!isCurrent()) return;
+
+        if (!ttsData.audioBase64) {
+          speakFreeBrowserVoice();
+          return;
+        }
+
+        if (!fallbackAudioElRef.current) {
+          fallbackAudioElRef.current = new Audio();
+        }
+        const audioEl = fallbackAudioElRef.current;
+        const blobUrl = base64ToAudioBlobUrl(
+          ttsData.audioBase64,
+          ttsData.mimeType || "audio/wav"
+        );
+        if (activeAudioBlobUrlRef.current) {
+          URL.revokeObjectURL(activeAudioBlobUrlRef.current);
+        }
+        activeAudioBlobUrlRef.current = blobUrl;
+
+        setIsJarvisSpeaking(true);
+        setHandsFreePhase("speaking");
+        setAudioLevel(0.48);
+
+        await playAudioBlobReliably(audioEl, blobUrl);
+
+        if (!isCurrent()) return;
+
+        audioEl.onended = () => {
+          finish();
+        };
+        audioEl.onerror = () => {
+          speakFreeBrowserVoice();
+        };
+      } catch {
+        speakFreeBrowserVoice();
+      }
+    },
+    [activeLanguage, profile.role, selectedVoice, stopFallbackPlayback]
+  );
+
+  // Runs a spoken or typed turn over HTTPS (/api/chat multi-provider free pool + local LLM offline backup + free voice playback)
   const processTurnOverHttps = useCallback(
     async (userText: string) => {
       const cleanPrompt = userText.trim();
-      if (!cleanPrompt) return;
+      if (!cleanPrompt) {
+        if (handsFreeActiveRef.current) {
+          resumeHandsFreeRef.current(200);
+        }
+        return;
+      }
 
       // In Listen & Revision mode, silently capture & auto-mark points without Jarvis interrupting
       if (sessionModeRef.current === "listen-only") {
@@ -335,7 +631,10 @@ export function LiveVoiceView({
         return;
       }
 
+      isBusyTurnRef.current = true;
+      stopHandsFreeListenersOnly();
       setIsTurnProcessing(true);
+      setHandsFreePhase("thinking");
       setErrorMsg(null);
       appendTranscriptChunk("user", cleanPrompt, true);
 
@@ -346,92 +645,522 @@ export function LiveVoiceView({
       fallbackHistoryRef.current = nextHistory.slice(-14);
 
       try {
-        const chatRes = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            messages: fallbackHistoryRef.current,
-            profile,
-            subject: profile.role === "student" ? subject : undefined,
-            useSearch: true,
-            language: activeLanguage,
-            speedMode: "fast",
-            stream: false,
-          }),
-        });
-        const chatData = (await chatRes.json()) as {
-          reply?: string;
-          error?: string;
-        };
-        if (!chatRes.ok || !chatData.reply) {
-          throw new Error(
-            chatData.error || "Jogi Jarvis could not reply right now."
-          );
+        let reply = "";
+
+        try {
+          const chatRes = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              messages: fallbackHistoryRef.current,
+              profile,
+              subject: profile.role === "student" ? subject : undefined,
+              useSearch: true,
+              language: activeLanguage,
+              speedMode: "fast",
+              stream: false,
+            }),
+          });
+          const chatData = (await chatRes.json()) as {
+            reply?: string;
+            error?: string;
+          };
+          if (chatRes.ok && chatData.reply?.trim()) {
+            reply = chatData.reply.trim();
+          } else {
+            throw new Error(
+              chatData.error || "Cloud reply temporarily unavailable."
+            );
+          }
+        } catch (cloudErr) {
+          // Seamless offline / zero-quota fallback to on-device Local LLM if cached/ready
+          const readyLocalKey = getReadyLocalModelKey();
+          if (readyLocalKey) {
+            const localReply = await generateLocalLlmPrompt({
+              modelKey: readyLocalKey,
+              systemPrompt: `You are Jogi Jarvis, a warm, helpful spoken voice assistant for ${profile.name} (${profile.role}). Reply in 2 to 4 clear, natural spoken sentences in ${activeLanguage === "Auto-Detect" ? "the same language as the user" : activeLanguage}. Do not use markdown formatting.`,
+              userPrompt: cleanPrompt,
+              maxTokens: 280,
+              temperature: 0.4,
+            });
+            if (localReply.trim()) {
+              reply = localReply.trim();
+            } else {
+              throw cloudErr;
+            }
+          } else {
+            throw cloudErr;
+          }
         }
 
-        const reply = chatData.reply.trim();
         fallbackHistoryRef.current = [
           ...fallbackHistoryRef.current,
           { role: "assistant" as const, content: reply },
         ].slice(-14);
         appendTranscriptChunk("jarvis", reply, true);
 
-        // Speak the answer aloud via Gemini TTS
-        const ttsRes = await fetch("/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: reply,
-            voiceName: selectedVoice,
-            role: profile.role,
-            language: activeLanguage,
-          }),
-        });
-        if (ttsRes.ok) {
-          const ttsData = (await ttsRes.json()) as { audioBase64?: string };
-          if (ttsData.audioBase64) {
-            stopFallbackPlayback();
-            const audio = new Audio(
-              `data:audio/wav;base64,${ttsData.audioBase64}`
-            );
-            audio.muted = false;
-            audio.volume = 1.0;
-            fallbackAudioElRef.current = audio;
-            setIsJarvisSpeaking(true);
-            setAudioLevel(0.45);
-            audio.onended = () => {
-              setIsJarvisSpeaking(false);
-              setAudioLevel(0);
-              fallbackAudioElRef.current = null;
-            };
-            audio.onerror = () => {
-              setIsJarvisSpeaking(false);
-              setAudioLevel(0);
-              fallbackAudioElRef.current = null;
-            };
-            await audio.play().catch(() => {
-              setIsJarvisSpeaking(false);
-              setAudioLevel(0);
-            });
-          }
+        if (!sessionPointsAwardedRef.current) {
+          sessionPointsAwardedRef.current = true;
+          onStudySessionComplete?.(profile.id, "Live Voice study session");
         }
-      } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : "Voice conversation turn failed."
-        );
-      } finally {
+
         setIsTurnProcessing(false);
+
+        await speakJarvisReply(reply, () => {
+          isBusyTurnRef.current = false;
+          if (handsFreeActiveRef.current) {
+            setHandsFreePhase("listening");
+            resumeHandsFreeRef.current(220);
+          }
+        });
+      } catch (err) {
+        isBusyTurnRef.current = false;
+        setIsTurnProcessing(false);
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Voice reply paused briefly. Please speak again."
+        );
+        if (handsFreeActiveRef.current) {
+          setHandsFreePhase("listening");
+          resumeHandsFreeRef.current(900);
+        }
       }
     },
     [
       activeLanguage,
       appendTranscriptChunk,
+      onStudySessionComplete,
       profile,
-      selectedVoice,
-      stopFallbackPlayback,
+      speakJarvisReply,
+      stopHandsFreeListenersOnly,
       subject,
     ]
   );
+
+  // Continuous 50ms RMS Voice Activity Detection (VAD) + /api/transcribe backup when browser SpeechRecognition isn't available
+  const startHandsFreeVadClip = useCallback(() => {
+    if (!handsFreeActiveRef.current || isBusyTurnRef.current) return;
+    const stream = mediaStreamRef.current;
+    if (!stream) return;
+
+    stopHandsFreeListenersOnly();
+    setHandsFreePhase("listening");
+
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : "audio/mp4";
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, { mimeType });
+    } catch {
+      return;
+    }
+
+    vadRecorderRef.current = recorder;
+    vadChunksRef.current = [];
+    vadForceSendRef.current = false;
+
+    let heardSpeech = false;
+    let voiceFrames = 0;
+    let silentRecycle = false;
+    const clipStartedAt = Date.now();
+    let lastSpeechAt = clipStartedAt;
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) {
+        vadChunksRef.current.push(ev.data);
+      }
+    };
+
+    recorder.onstop = async () => {
+      if (vadIntervalRef.current !== null) {
+        window.clearInterval(vadIntervalRef.current);
+        vadIntervalRef.current = null;
+      }
+      if (!handsFreeActiveRef.current) return;
+
+      const blob = new Blob(vadChunksRef.current, { type: mimeType });
+      vadChunksRef.current = [];
+
+      if ((silentRecycle || !heardSpeech) && !vadForceSendRef.current) {
+        resumeHandsFreeRef.current(120);
+        return;
+      }
+
+      if (blob.size < 350) {
+        resumeHandsFreeRef.current(150);
+        return;
+      }
+
+      isBusyTurnRef.current = true;
+      setIsTurnProcessing(true);
+      setHandsFreePhase("thinking");
+
+      try {
+        const audioBase64 = await blobToBase64(blob);
+        const cleanMime = mimeType.split(";")[0];
+        const res = await fetch("/api/transcribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audioBase64, mimeType: cleanMime }),
+        });
+        const data = (await res.json()) as {
+          transcript?: string;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || "Could not transcribe voice clip.");
+        }
+        const spoken = data.transcript?.trim() || "";
+        if (spoken) {
+          await processTurnOverHttps(spoken);
+        } else {
+          isBusyTurnRef.current = false;
+          setIsTurnProcessing(false);
+          resumeHandsFreeRef.current(180);
+        }
+      } catch (err) {
+        isBusyTurnRef.current = false;
+        setIsTurnProcessing(false);
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not understand audio clip."
+        );
+        resumeHandsFreeRef.current(700);
+      }
+    };
+
+    try {
+      recorder.start();
+    } catch {
+      resumeHandsFreeRef.current(350);
+      return;
+    }
+
+    try {
+      if (!vadCtxRef.current || vadCtxRef.current.state === "closed") {
+        vadCtxRef.current = new AudioContext();
+      }
+      if (vadCtxRef.current.state === "suspended") {
+        void vadCtxRef.current.resume();
+      }
+      const source = vadCtxRef.current.createMediaStreamSource(stream);
+      const analyser = vadCtxRef.current.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      const buf = new Float32Array(analyser.fftSize);
+
+      vadIntervalRef.current = window.setInterval(() => {
+        if (
+          !handsFreeActiveRef.current ||
+          !vadRecorderRef.current ||
+          vadRecorderRef.current.state !== "recording"
+        ) {
+          return;
+        }
+        if (isMutedRef.current) {
+          setAudioLevel(0);
+          return;
+        }
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i += 1) {
+          sum += buf[i] * buf[i];
+        }
+        const rms = Math.sqrt(sum / buf.length);
+        setAudioLevel((prev) => prev * 0.55 + Math.min(1, rms * 6.0) * 0.45);
+
+        const now = Date.now();
+        if (rms > 0.015) {
+          voiceFrames += 1;
+          lastSpeechAt = now;
+          if (voiceFrames >= 2 && !heardSpeech) {
+            heardSpeech = true;
+            setHandsFreePhase("hearing");
+          }
+        }
+
+        if (
+          (heardSpeech && now - lastSpeechAt >= 750) ||
+          (heardSpeech && now - clipStartedAt >= 16000)
+        ) {
+          if (vadRecorderRef.current.state === "recording") {
+            vadRecorderRef.current.stop();
+          }
+          return;
+        }
+
+        if (!heardSpeech && now - clipStartedAt >= 9000) {
+          silentRecycle = true;
+          if (vadRecorderRef.current.state === "recording") {
+            vadRecorderRef.current.stop();
+          }
+        }
+      }, 50);
+    } catch {
+      vadIntervalRef.current = window.setInterval(() => {
+        if (vadRecorderRef.current?.state === "recording") {
+          vadForceSendRef.current = true;
+          vadRecorderRef.current.stop();
+        }
+      }, 5500);
+    }
+  }, [processTurnOverHttps, stopHandsFreeListenersOnly]);
+
+  // Free zero-quota native browser SpeechRecognition listener (with automatic failover to VAD)
+  const startFreeSpeechRecognitionTurn = useCallback(() => {
+    if (!handsFreeActiveRef.current || isBusyTurnRef.current) return;
+    if (isMutedRef.current) {
+      setHandsFreePhase("listening");
+      return;
+    }
+
+    const SpeechRecCtor = getBrowserSpeechRecognitionCtor();
+    if (!SpeechRecCtor || handsFreeEngineRef.current === "vad") {
+      handsFreeEngineRef.current = "vad";
+      startHandsFreeVadClip();
+      return;
+    }
+
+    stopHandsFreeListenersOnly();
+    setHandsFreePhase("listening");
+    setLiveInterimText("");
+
+    try {
+      const rec = new SpeechRecCtor();
+      rec.lang = resolveLanguageBcp47(activeLanguage);
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      let finalCaptured = "";
+      let latestInterim = "";
+      let handledEnd = false;
+
+      rec.onstart = () => {
+        if (!handsFreeActiveRef.current) return;
+        setHandsFreePhase("listening");
+      };
+
+      rec.onresult = (ev) => {
+        if (!handsFreeActiveRef.current || isMutedRef.current) return;
+        let interim = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+          const result = ev.results[i];
+          const text = result?.[0]?.transcript || "";
+          if (result.isFinal) {
+            finalCaptured = `${finalCaptured} ${text}`.trim();
+          } else {
+            interim = `${interim} ${text}`.trim();
+          }
+        }
+        latestInterim = interim;
+        const preview = `${finalCaptured} ${interim}`.trim();
+        if (preview) {
+          setHandsFreePhase("hearing");
+          setLiveInterimText(preview);
+        }
+      };
+
+      rec.onerror = (ev) => {
+        if (!handsFreeActiveRef.current) return;
+        const code = ev.error || "";
+        if (code === "no-speech" || code === "aborted") {
+          return;
+        }
+        // Switch automatically to server VAD + /api/transcribe if browser speech service isn't available
+        if (
+          code === "service-not-allowed" ||
+          code === "network" ||
+          code === "language-not-supported" ||
+          code === "audio-capture"
+        ) {
+          handledEnd = true;
+          handsFreeEngineRef.current = "vad";
+          speechRecRef.current = null;
+          startHandsFreeVadClip();
+        }
+      };
+
+      rec.onend = () => {
+        if (speechRecRef.current === rec) {
+          speechRecRef.current = null;
+        }
+        if (handledEnd || !handsFreeActiveRef.current || isBusyTurnRef.current) {
+          return;
+        }
+        const spoken = (finalCaptured || latestInterim).trim();
+        setLiveInterimText("");
+        if (spoken && !isMutedRef.current) {
+          void processTurnOverHttps(spoken);
+        } else {
+          resumeHandsFreeRef.current(220);
+        }
+      };
+
+      speechRecRef.current = rec;
+      rec.start();
+    } catch {
+      handsFreeEngineRef.current = "vad";
+      startHandsFreeVadClip();
+    }
+  }, [
+    activeLanguage,
+    processTurnOverHttps,
+    startHandsFreeVadClip,
+    stopHandsFreeListenersOnly,
+  ]);
+
+  useEffect(() => {
+    resumeHandsFreeRef.current = (delayMs = 200) => {
+      if (!handsFreeActiveRef.current || isBusyTurnRef.current) return;
+      if (handsFreeRestartTimerRef.current !== null) {
+        window.clearTimeout(handsFreeRestartTimerRef.current);
+      }
+      handsFreeRestartTimerRef.current = window.setTimeout(() => {
+        handsFreeRestartTimerRef.current = null;
+        if (!handsFreeActiveRef.current || isBusyTurnRef.current) return;
+        if (isMutedRef.current) return;
+        if (handsFreeEngineRef.current === "speech-rec") {
+          startFreeSpeechRecognitionTurn();
+        } else {
+          startHandsFreeVadClip();
+        }
+      }, delayMs);
+    };
+  }, [startFreeSpeechRecognitionTurn, startHandsFreeVadClip]);
+
+  // React to Mute/Unmute cleanly while in Free Hands-Free mode
+  useEffect(() => {
+    if (!handsFreeActiveRef.current || status !== "connected") return;
+    if (isMuted) {
+      stopHandsFreeListenersOnly();
+      setAudioLevel(0);
+    } else if (!isBusyTurnRef.current) {
+      resumeHandsFreeRef.current(150);
+    }
+  }, [isMuted, status, stopHandsFreeListenersOnly]);
+
+  // Seamlessly switch to Free Hands-Free Live Voice without closing the microphone or showing quota errors
+  const activateFreeHandsFreeVoice = useCallback(
+    (notice?: string) => {
+      if (!mediaStreamRef.current) {
+        stopSession();
+        return;
+      }
+
+      // Close Gemini Live WS resources while keeping the live microphone stream open
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (processorRef.current) {
+        processorRef.current.disconnect();
+        processorRef.current.onaudioprocess = null;
+        processorRef.current = null;
+      }
+      if (inputAudioCtxRef.current) {
+        void inputAudioCtxRef.current.close().catch(() => {});
+        inputAudioCtxRef.current = null;
+      }
+      if (playerRef.current) {
+        void playerRef.current.close();
+        playerRef.current = null;
+      }
+      if (wsRef.current) {
+        const oldWs = wsRef.current;
+        wsRef.current = null;
+        try {
+          oldWs.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      setErrorMsg(null);
+      setTransport("handsfree-free");
+      setStatus("connected");
+      handsFreeActiveRef.current = true;
+      isBusyTurnRef.current = false;
+      handsFreeEngineRef.current = getBrowserSpeechRecognitionCtor()
+        ? "speech-rec"
+        : "vad";
+
+      setInfoMsg(
+        notice ||
+          "Free Hands-Free Live Voice active — just speak naturally and Jogi Jarvis will listen and reply aloud with zero quota limits."
+      );
+
+      updateJarvisMediaSession({
+        title: `Live Voice with ${profile.name}`,
+        artist: "Jogi Jarvis",
+        album: "Free Hands-Free Voice Studio",
+        playbackState: "playing",
+        handlers: {
+          onStop: () => stopSession(),
+        },
+      });
+
+      if (timerRef.current === null) {
+        timerRef.current = window.setInterval(() => {
+          setElapsedSeconds((s) => s + 1);
+        }, 1000);
+      }
+
+      // Start live mic level animation when using SpeechRecognition (VAD updates level inside its own loop)
+      if (handsFreeEngineRef.current === "speech-rec") {
+        try {
+          if (!vadCtxRef.current || vadCtxRef.current.state === "closed") {
+            vadCtxRef.current = new AudioContext();
+          }
+          if (vadCtxRef.current.state === "suspended") {
+            void vadCtxRef.current.resume();
+          }
+          const src = vadCtxRef.current.createMediaStreamSource(
+            mediaStreamRef.current
+          );
+          const analyser = vadCtxRef.current.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          const tickMeter = () => {
+            if (!handsFreeActiveRef.current) return;
+            if (!isMutedRef.current && !isBusyTurnRef.current) {
+              analyser.getByteTimeDomainData(data);
+              let sum = 0;
+              for (let i = 0; i < data.length; i += 1) {
+                const v = (data[i] - 128) / 128;
+                sum += v * v;
+              }
+              const rms = Math.min(1, Math.sqrt(sum / data.length) * 4.5);
+              setAudioLevel((prev) => prev * 0.65 + rms * 0.35);
+            }
+            rafRef.current = requestAnimationFrame(tickMeter);
+          };
+          rafRef.current = requestAnimationFrame(tickMeter);
+        } catch {
+          // ignore visual meter failure
+        }
+      }
+
+      resumeHandsFreeRef.current(100);
+    },
+    [profile.name, stopSession]
+  );
+
+  // Allow user to interrupt Jarvis while speaking and talk immediately
+  const handleInterruptAndSpeak = useCallback(() => {
+    stopFallbackPlayback();
+    isBusyTurnRef.current = false;
+    setIsTurnProcessing(false);
+    if (handsFreeActiveRef.current) {
+      setHandsFreePhase("listening");
+      resumeHandsFreeRef.current(80);
+    }
+  }, [stopFallbackPlayback]);
 
   const toggleFallbackRecording = useCallback(async () => {
     setErrorMsg(null);
@@ -520,6 +1249,12 @@ export function LiveVoiceView({
     setStatus("connecting");
     setElapsedSeconds(0);
 
+    // Unlock browser TTS & HTMLAudioElement inside user tap gesture for reliable mobile playback
+    unlockBrowserSpeech();
+    if (!fallbackAudioElRef.current) {
+      fallbackAudioElRef.current = new Audio();
+    }
+
     try {
       // 1. Request microphone access immediately inside the user click gesture
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -531,7 +1266,11 @@ export function LiveVoiceView({
       });
       mediaStreamRef.current = stream;
 
-      // 2. Wake up the server (important for Render free-tier cold starts)
+      void requestAudioWakeLock().then((lock) => {
+        if (lock) wakeLockRef.current = lock;
+      });
+
+      // 2. Wake up the server (important for cold starts)
       await fetch("/api/health").catch(() => {});
 
       // Silent Listen & Revision mode: capture spoken study material and auto-mark important points without interrupting
@@ -550,13 +1289,13 @@ export function LiveVoiceView({
       const player = new LiveAudioPlayer((speaking) => {
         setIsJarvisSpeaking(speaking);
       });
+      player.unlock();
       playerRef.current = player;
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = `${protocol}//${window.location.host}/api/live`;
 
-      // Try WebSocket handshake with 1 automatic retry
-      const openLiveWebSocket = (attempt: number): Promise<WebSocket> =>
+      const openLiveWebSocket = (): Promise<WebSocket> =>
         new Promise((resolve, reject) => {
           const socket = new WebSocket(wsUrl);
           let settled = false;
@@ -571,7 +1310,7 @@ export function LiveVoiceView({
               }
               reject(new Error("WebSocket handshake timed out."));
             }
-          }, 8000);
+          }, 4500);
 
           socket.onopen = () => {
             if (!settled) {
@@ -585,33 +1324,21 @@ export function LiveVoiceView({
             if (!settled) {
               settled = true;
               window.clearTimeout(timeoutId);
-              reject(new Error(`WebSocket attempt ${attempt} failed.`));
+              reject(new Error("WebSocket connection failed."));
             }
           };
         });
 
       let ws: WebSocket | null = null;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          ws = await openLiveWebSocket(attempt);
-          break;
-        } catch {
-          if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 700));
-          }
-        }
+      try {
+        ws = await openLiveWebSocket();
+      } catch {
+        ws = null;
       }
 
-      // If WebSockets are blocked by a proxy/firewall/iframe, seamlessly use HTTPS Voice Mode
+      // If WebSockets are unavailable, seamlessly launch Free Hands-Free Voice Mode
       if (!ws) {
-        setTransport("turn-https");
-        setStatus("connected");
-        setInfoMsg(
-          "Connected in Voice Talk mode (Tap 'Speak Now' to talk and hear Jogi Jarvis reply aloud)."
-        );
-        timerRef.current = window.setInterval(() => {
-          setElapsedSeconds((s) => s + 1);
-        }, 1000);
+        activateFreeHandsFreeVoice();
         return;
       }
 
@@ -635,6 +1362,7 @@ export function LiveVoiceView({
             audio?: string;
             text?: string;
             message?: string;
+            reason?: string;
           };
 
           if (msg.type === "ready") {
@@ -718,16 +1446,20 @@ export function LiveVoiceView({
             return;
           }
 
-          if (msg.type === "error") {
-            setErrorMsg(
-              msg.message || "Live voice encountered a connection issue."
-            );
-            setStatus("error");
+          // Seamlessly switch to Free Hands-Free Live Voice on quota/1011/error instead of breaking!
+          if (msg.type === "fallback_handsfree" || msg.type === "error") {
+            if (wsRef.current === ws) {
+              activateFreeHandsFreeVoice(
+                "Free Hands-Free Live Voice active — just speak naturally and Jogi Jarvis will reply aloud."
+              );
+            }
             return;
           }
 
           if (msg.type === "closed") {
-            stopSession();
+            if (wsRef.current === ws) {
+              stopSession();
+            }
           }
         } catch {
           // ignore malformed messages
@@ -736,17 +1468,17 @@ export function LiveVoiceView({
 
       ws.onerror = () => {
         if (wsRef.current === ws) {
-          setErrorMsg(
-            "Live voice connection interrupted. Please click Start Live Voice Session to reconnect."
+          activateFreeHandsFreeVoice(
+            "Free Hands-Free Live Voice active — speak naturally and Jogi Jarvis will reply aloud."
           );
-          stopSession();
-          setStatus("error");
         }
       };
 
       ws.onclose = () => {
         if (wsRef.current === ws) {
-          stopSession();
+          activateFreeHandsFreeVoice(
+            "Free Hands-Free Live Voice active — speak naturally and Jogi Jarvis will reply aloud."
+          );
         }
       };
     } catch {
@@ -757,8 +1489,10 @@ export function LiveVoiceView({
       setStatus("error");
     }
   }, [
+    activateFreeHandsFreeVoice,
     activeLanguage,
     appendTranscriptChunk,
+    onStudySessionComplete,
     profile,
     selectedVoice,
     stopSession,
@@ -792,7 +1526,7 @@ export function LiveVoiceView({
       return;
     }
 
-    if (transport === "turn-https") {
+    if (transport === "turn-https" || transport === "handsfree-free") {
       setTextNudge("");
       void processTurnOverHttps(text);
       return;
@@ -941,6 +1675,26 @@ export function LiveVoiceView({
         .filter(Boolean)
         .join(" ");
 
+      const speakRevisionBrowserFallback = () => {
+        speakTokenRef.current += 1;
+        const tok = speakTokenRef.current;
+        const ok = speakWithChunkedBrowserTts({
+          text: spokenRevision,
+          bcp47: resolveLanguageBcp47(activeLanguage),
+          isStillCurrent: () => speakTokenRef.current === tok,
+          onEnd: () => setIsPlayingRevision(false),
+          onError: () => setIsPlayingRevision(false),
+        });
+        if (!ok) {
+          setIsPlayingRevision(false);
+        }
+      };
+
+      if (Date.now() < ttsCooldownUntilRef.current) {
+        speakRevisionBrowserFallback();
+        return;
+      }
+
       const res = await fetch("/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -951,12 +1705,16 @@ export function LiveVoiceView({
           language: activeLanguage,
         }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         audioBase64?: string;
         error?: string;
       };
       if (!res.ok || !data.audioBase64) {
-        throw new Error(data.error || "Could not read the revision note aloud.");
+        if (res.status === 429 || res.status === 402 || res.status === 403) {
+          ttsCooldownUntilRef.current = Date.now() + 10 * 60 * 1000;
+        }
+        speakRevisionBrowserFallback();
+        return;
       }
 
       const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
@@ -968,14 +1726,11 @@ export function LiveVoiceView({
         revisionAudioElRef.current = null;
       };
       audio.onerror = () => {
-        setIsPlayingRevision(false);
         revisionAudioElRef.current = null;
+        speakRevisionBrowserFallback();
       };
       await audio.play();
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Could not play revision audio."
-      );
+    } catch {
       setIsPlayingRevision(false);
     }
   };
@@ -1001,19 +1756,29 @@ export function LiveVoiceView({
             : isTurnProcessing
               ? "Auto-marking important points for revision..."
               : "Silent Listen Mode — Tap Record Study Point"
-          : transport === "turn-https"
-            ? isTurnRecording
-              ? `Listening to ${profile.name}... Tap Stop to send`
-              : isTurnProcessing
-                ? "Jogi Jarvis is preparing a spoken reply..."
-                : isJarvisSpeaking
+          : transport === "handsfree-free"
+            ? isMuted
+              ? "Microphone muted"
+              : isTurnProcessing || handsFreePhase === "thinking"
+                ? "Jogi Jarvis is thinking..."
+                : isJarvisSpeaking || handsFreePhase === "speaking"
                   ? "Jogi Jarvis is speaking"
-                  : "Ready — Tap Speak Now to ask a question"
-            : isJarvisSpeaking
-              ? "Jogi Jarvis is speaking"
-              : isMuted
-                ? "Microphone muted"
-                : `Listening to ${profile.name}`
+                  : handsFreePhase === "hearing"
+                    ? `Hearing ${profile.name}...`
+                    : `Listening freely to ${profile.name}`
+            : transport === "turn-https"
+              ? isTurnRecording
+                ? `Listening to ${profile.name}... Tap Stop to send`
+                : isTurnProcessing
+                  ? "Jogi Jarvis is preparing a spoken reply..."
+                  : isJarvisSpeaking
+                    ? "Jogi Jarvis is speaking"
+                    : "Ready — Tap Speak Now to ask a question"
+              : isJarvisSpeaking
+                ? "Jogi Jarvis is speaking"
+                : isMuted
+                  ? "Microphone muted"
+                  : `Listening to ${profile.name}`
         : status === "error"
           ? "Connection paused"
           : sessionMode === "listen-only"
@@ -1119,7 +1884,9 @@ export function LiveVoiceView({
                     <Loader2 className="h-9 w-9 animate-spin text-blue-700" />
                   ) : isJarvisSpeaking ? (
                     <Volume2 className="h-9 w-9" />
-                  ) : isMuted && status === "connected" && transport === "live-ws" ? (
+                  ) : isMuted &&
+                    status === "connected" &&
+                    (transport === "live-ws" || transport === "handsfree-free") ? (
                     <MicOff className="h-9 w-9" />
                   ) : (
                     <Mic className="h-9 w-9" />
@@ -1130,13 +1897,20 @@ export function LiveVoiceView({
               <p className="mt-6 text-base font-semibold text-slate-900 text-center">
                 {statusText}
               </p>
+              {liveInterimText && status === "connected" && (
+                <p className="mt-2 px-3 py-1.5 rounded-lg bg-blue-50 border border-blue-200 text-xs font-medium text-blue-900 text-center max-w-sm">
+                  &ldquo;{liveInterimText}&rdquo;
+                </p>
+              )}
               <p className="mt-1.5 text-xs text-slate-500 text-center max-w-sm leading-relaxed">
                 {status === "connected"
                   ? sessionMode === "listen-only"
                     ? "Read aloud, recite a lesson, or listen to class — Jogi Jarvis stays silent, auto-marks important points, and keeps them ready for revision."
-                    : transport === "turn-https"
-                      ? "Tap Speak Now to ask your question in Odia, Hindi, English, or any language, then tap Stop & Send."
-                      : "Speak naturally — Jogi Jarvis replies aloud and automatically marks important study points for your notes."
+                    : transport === "handsfree-free"
+                      ? "Speak naturally and pause — Jogi Jarvis hears you automatically, replies aloud, and resumes listening hands-free."
+                      : transport === "turn-https"
+                        ? "Tap Speak Now to ask your question in Odia, Hindi, English, or any language, then tap Stop & Send."
+                        : "Speak naturally — Jogi Jarvis replies aloud and automatically marks important study points for your notes."
                   : sessionMode === "listen-only"
                     ? "Jogi Jarvis listens without interrupting, auto-marks important study points, and keeps them ready for revision, PDF, or Print."
                     : profile.role === "parent"
@@ -1241,22 +2015,34 @@ export function LiveVoiceView({
                         </span>
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setIsMuted((m) => !m)}
-                        className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold border transition-colors min-h-[44px] whitespace-nowrap ${
-                          isMuted
-                            ? "bg-amber-50 border-amber-300 text-amber-900"
-                            : "bg-white border-slate-200 text-slate-800 hover:bg-slate-50"
-                        }`}
-                      >
-                        {isMuted ? (
-                          <MicOff className="h-4 w-4" />
-                        ) : (
-                          <Mic className="h-4 w-4" />
+                      <>
+                        {transport === "handsfree-free" && isJarvisSpeaking && (
+                          <button
+                            type="button"
+                            onClick={handleInterruptAndSpeak}
+                            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold bg-amber-600 hover:bg-amber-700 text-white transition-colors min-h-[44px] whitespace-nowrap"
+                          >
+                            <VolumeX className="h-4 w-4" />
+                            <span>Interrupt &amp; Speak</span>
+                          </button>
                         )}
-                        <span>{isMuted ? "Unmute" : "Mute Mic"}</span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsMuted((m) => !m)}
+                          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold border transition-colors min-h-[44px] whitespace-nowrap ${
+                            isMuted
+                              ? "bg-amber-50 border-amber-300 text-amber-900"
+                              : "bg-white border-slate-200 text-slate-800 hover:bg-slate-50"
+                          }`}
+                        >
+                          {isMuted ? (
+                            <MicOff className="h-4 w-4" />
+                          ) : (
+                            <Mic className="h-4 w-4" />
+                          )}
+                          <span>{isMuted ? "Unmute" : "Mute Mic"}</span>
+                        </button>
+                      </>
                     )}
 
                     <button
