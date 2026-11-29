@@ -583,7 +583,127 @@ async function startServer() {
     }
   });
 
-  // 2. Audio Transcription Endpoint (multi-model free fallback: gemini-3.5-transcribe -> gemini-3.1-flash-lite -> gemini-4-hydrogen -> Groq Whisper)
+  // Shared multi-provider audio transcription helper (Gemini -> Groq Whisper -> OpenAI Whisper)
+  const transcribeAudioWithFallback = async (
+    audioBase64: string,
+    mimeType = "audio/wav"
+  ): Promise<{ transcript: string; model?: string }> => {
+    const transcribePrompt =
+      "Automatically detect the spoken language (any world language, regional Indian language, or mixed-language speech like Hinglish) and transcribe this audio accurately in its natural script without translating. Return ONLY the clean transcribed text without extra commentary. If the audio contains only silence, breathing, or background noise with no clear human speech, return an empty string.";
+
+    let lastErr: unknown = null;
+
+    if (hasGeminiKey()) {
+      const ai = getAiClient();
+      const geminiTranscribeModels = orderByCooldown(
+        ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
+        (model) => ({ provider: "gemini-transcribe", model })
+      );
+
+      for (const model of geminiTranscribeModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: audioBase64,
+                  },
+                },
+                { text: transcribePrompt },
+              ],
+            },
+          });
+
+          const transcript = (response.text || "").trim();
+          return { transcript, model };
+        } catch (err) {
+          markModelCooldown(
+            "gemini-transcribe",
+            model,
+            getCooldownMsForError(err)
+          );
+          lastErr = err;
+        }
+      }
+    }
+
+    const audioBuf = Buffer.from(audioBase64, "base64");
+    const ext = mimeType.includes("mp4")
+      ? "m4a"
+      : mimeType.includes("wav")
+        ? "wav"
+        : "webm";
+
+    // Groq Whisper fast fallback
+    const groqKey = process.env.GROQ_API_KEY?.trim();
+    if (groqKey) {
+      try {
+        const form = new FormData();
+        form.append(
+          "file",
+          new Blob([audioBuf], { type: mimeType }),
+          `voice.${ext}`
+        );
+        form.append("model", "whisper-large-v3-turbo");
+        form.append("response_format", "json");
+
+        const groqRes = await fetch(
+          "https://api.groq.com/openai/v1/audio/transcriptions",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${groqKey}` },
+            body: form,
+          }
+        );
+        if (groqRes.ok) {
+          const groqData = (await groqRes.json()) as { text?: string };
+          const transcript = (groqData.text || "").trim();
+          return { transcript, model: "groq-whisper-large-v3-turbo" };
+        }
+      } catch (groqErr) {
+        lastErr = groqErr;
+      }
+    }
+
+    // OpenAI Whisper fallback
+    const openAiKey = process.env.OPENAI_API_KEY?.trim();
+    if (openAiKey) {
+      try {
+        const form = new FormData();
+        form.append(
+          "file",
+          new Blob([audioBuf], { type: mimeType }),
+          `voice.${ext}`
+        );
+        form.append("model", "gpt-4o-mini-transcribe");
+        form.append("response_format", "json");
+
+        const oaRes = await fetch(
+          "https://api.openai.com/v1/audio/transcriptions",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${openAiKey}` },
+            body: form,
+          }
+        );
+        if (oaRes.ok) {
+          const oaData = (await oaRes.json()) as { text?: string };
+          const transcript = (oaData.text || "").trim();
+          return { transcript, model: "openai-gpt-4o-mini-transcribe" };
+        }
+      } catch (oaErr) {
+        lastErr = oaErr;
+      }
+    }
+
+    if (lastErr) throw lastErr;
+    return { transcript: "" };
+  };
+
+  // 2. Audio Transcription Endpoint (multi-model free fallback: gemini-3.5-transcribe -> gemini-3.1-flash-lite -> gemini-4-hydrogen -> Groq Whisper -> OpenAI Whisper)
   app.post("/api/transcribe", async (req, res) => {
     try {
       const { audioBase64, mimeType = "audio/webm" } = req.body as {
@@ -595,125 +715,8 @@ async function startServer() {
         return res.status(400).json({ error: "No audio data provided." });
       }
 
-      const transcribePrompt =
-        "Automatically detect the spoken language (any world language, regional Indian language, or mixed-language speech like Hinglish) and transcribe this audio accurately in its natural script without translating. Return only the clean transcribed text without extra commentary.";
-
-      let lastErr: unknown = null;
-
-      if (hasGeminiKey()) {
-        const ai = getAiClient();
-        const geminiTranscribeModels = orderByCooldown(
-          ["gemini-3.5-transcribe", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
-          (model) => ({ provider: "gemini-transcribe", model })
-        );
-
-        for (const model of geminiTranscribeModels) {
-          try {
-            const response = await ai.models.generateContent({
-              model,
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType,
-                      data: audioBase64,
-                    },
-                  },
-                  { text: transcribePrompt },
-                ],
-              },
-            });
-
-            const transcript = (response.text || "").trim();
-            if (transcript) {
-              return res.json({ transcript, model });
-            }
-          } catch (err) {
-            markModelCooldown(
-              "gemini-transcribe",
-              model,
-              getCooldownMsForError(err)
-            );
-            lastErr = err;
-          }
-        }
-      }
-
-      // Optional Groq Whisper free-tier fallback when GROQ_API_KEY is configured
-      const audioBuf = Buffer.from(audioBase64, "base64");
-      const ext = mimeType.includes("mp4")
-        ? "m4a"
-        : mimeType.includes("wav")
-          ? "wav"
-          : "webm";
-
-      const groqKey = process.env.GROQ_API_KEY?.trim();
-      if (groqKey) {
-        try {
-          const form = new FormData();
-          form.append(
-            "file",
-            new Blob([audioBuf], { type: mimeType }),
-            `voice.${ext}`
-          );
-          form.append("model", "whisper-large-v3-turbo");
-          form.append("response_format", "json");
-
-          const groqRes = await fetch(
-            "https://api.groq.com/openai/v1/audio/transcriptions",
-            {
-              method: "POST",
-              headers: { Authorization: `Bearer ${groqKey}` },
-              body: form,
-            }
-          );
-          if (groqRes.ok) {
-            const groqData = (await groqRes.json()) as { text?: string };
-            const transcript = (groqData.text || "").trim();
-            if (transcript) {
-              return res.json({ transcript, model: "groq-whisper-large-v3-turbo" });
-            }
-          }
-        } catch (groqErr) {
-          lastErr = groqErr;
-        }
-      }
-
-      // Optional OpenAI Whisper fallback when OPENAI_API_KEY is configured
-      const openAiKey = process.env.OPENAI_API_KEY?.trim();
-      if (openAiKey) {
-        try {
-          const form = new FormData();
-          form.append(
-            "file",
-            new Blob([audioBuf], { type: mimeType }),
-            `voice.${ext}`
-          );
-          form.append("model", "gpt-4o-mini-transcribe");
-          form.append("response_format", "json");
-
-          const oaRes = await fetch(
-            "https://api.openai.com/v1/audio/transcriptions",
-            {
-              method: "POST",
-              headers: { Authorization: `Bearer ${openAiKey}` },
-              body: form,
-            }
-          );
-          if (oaRes.ok) {
-            const oaData = (await oaRes.json()) as { text?: string };
-            const transcript = (oaData.text || "").trim();
-            if (transcript) {
-              return res.json({ transcript, model: "openai-gpt-4o-mini-transcribe" });
-            }
-          }
-        } catch (oaErr) {
-          lastErr = oaErr;
-        }
-      }
-
-      if (lastErr) throw lastErr;
-      return res.json({ transcript: "" });
+      const result = await transcribeAudioWithFallback(audioBase64, mimeType);
+      return res.json(result);
     } catch (err) {
       const formatted = formatApiError(err);
       return res.status(formatted.status).json({ error: formatted.message });
@@ -1357,41 +1360,11 @@ async function startServer() {
       // Standard fallback pipeline if text was provided or one-shot audio wasn't used
       if (!parsed) {
         if (!spokenText && audioBase64) {
-          const ai = getAiClient();
-          const transcribeParts = [
-            {
-              inlineData: {
-                mimeType: audioMimeType,
-                data: audioBase64,
-              },
-            },
-            {
-              text: "Automatically detect the exact spoken language (any world language or dialect) and transcribe this audio faithfully in its natural native script without translating. Return ONLY the clean spoken transcript. If there is only silence or background noise, return an empty string.",
-            },
-          ];
-
-          try {
-            const transcribeRes = await withRetry(
-              () =>
-                ai.models.generateContent({
-                  model: "gemini-3.5-transcribe",
-                  contents: { parts: transcribeParts },
-                }),
-              2
-            );
-            spokenText = (transcribeRes.text || "").trim();
-          } catch {
-            const { response: fallbackAudioRes } =
-              await generateGeminiTextWithFallback(
-                ai,
-                [{ role: "user", parts: transcribeParts }],
-                () => ({
-                  systemInstruction:
-                    "You are an accurate multilingual speech transcriber. Output only the clean spoken words in their original language, or empty string if only noise.",
-                })
-              );
-            spokenText = (fallbackAudioRes.text || "").trim();
-          }
+          const transcribed = await transcribeAudioWithFallback(
+            audioBase64,
+            audioMimeType
+          );
+          spokenText = (transcribed.transcript || "").trim();
         }
 
         const cleanedNoiseCheck = spokenText

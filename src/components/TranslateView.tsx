@@ -20,7 +20,6 @@ import {
 import type { FamilyProfile } from "../types";
 import { WORLD_TRANSLATION_LANGUAGES } from "../data/defaults";
 import {
-  blobToBase64,
   float32ToPcm16Base64,
   LiveAudioPlayer,
 } from "../utils/audio";
@@ -44,11 +43,7 @@ import {
   getReadyLocalModelKey,
   isLocalBrowserEnginePreferred,
 } from "../utils/localLlm";
-import {
-  getBrowserSpeechRecognitionCtor,
-  resolveSpeechRecLocale,
-  type BrowserSpeechRecognition,
-} from "../utils/speechRecognition";
+import { AlwaysOnSilentMic } from "../utils/alwaysOnMic";
 
 type SessionStatus = "idle" | "connecting" | "connected" | "error";
 type TransportMode = "live-ws" | "handsfree-https";
@@ -182,15 +177,10 @@ export function TranslateView({
   // Live transcript sealing ref so each speaker turn starts a clean card
   const sealNextLiveTurnRef = useRef(true);
 
-  // Hands-free HTTPS VAD & zero-quota SpeechRecognition fallback refs
+  // Always-on silent hands-free interpreter refs (zero OS mic toggling, zero chimes)
   const handsFreeActiveRef = useRef(false);
-  const handsFreeSpeechRecRef = useRef<BrowserSpeechRecognition | null>(null);
-  const vadCtxRef = useRef<AudioContext | null>(null);
-  const vadIntervalRef = useRef<number | null>(null);
-  const vadResumeTimerRef = useRef<number | null>(null);
-  const vadRecorderRef = useRef<MediaRecorder | null>(null);
-  const vadChunksRef = useRef<Blob[]>([]);
-  const vadForceSendRef = useRef(false);
+  const handsFreeBusyRef = useRef(false);
+  const alwaysOnMicRef = useRef<AlwaysOnSilentMic | null>(null);
 
   // Unary TTS audio playback refs (for Replay, Typed Translate, and HTTPS fallback)
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -209,6 +199,12 @@ export function TranslateView({
 
   useEffect(() => {
     isMutedRef.current = isMuted;
+    if (alwaysOnMicRef.current?.isActive()) {
+      alwaysOnMicRef.current.setPaused(isMuted || handsFreeBusyRef.current);
+      if (isMuted) {
+        setAudioLevel(0);
+      }
+    }
   }, [isMuted]);
 
   useEffect(() => {
@@ -565,40 +561,11 @@ export function TranslateView({
   );
 
   const cleanupHandsFreeVad = useCallback(() => {
-    if (handsFreeSpeechRecRef.current) {
-      const rec = handsFreeSpeechRecRef.current;
-      handsFreeSpeechRecRef.current = null;
-      rec.onstart = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.abort();
-      } catch {
-        // ignore
-      }
+    if (alwaysOnMicRef.current) {
+      alwaysOnMicRef.current.stop(true);
+      alwaysOnMicRef.current = null;
     }
-    if (vadIntervalRef.current !== null) {
-      window.clearInterval(vadIntervalRef.current);
-      vadIntervalRef.current = null;
-    }
-    if (vadResumeTimerRef.current !== null) {
-      window.clearTimeout(vadResumeTimerRef.current);
-      vadResumeTimerRef.current = null;
-    }
-    if (vadRecorderRef.current && vadRecorderRef.current.state !== "inactive") {
-      try {
-        vadRecorderRef.current.onstop = null;
-        vadRecorderRef.current.stop();
-      } catch {
-        // ignore
-      }
-    }
-    vadRecorderRef.current = null;
-    if (vadCtxRef.current) {
-      void vadCtxRef.current.close().catch(() => {});
-      vadCtxRef.current = null;
-    }
+    handsFreeBusyRef.current = false;
   }, []);
 
   const stopSession = useCallback(() => {
@@ -657,457 +624,66 @@ export function TranslateView({
     setStatus("idle");
   }, [cleanupHandsFreeVad, releaseWakeLock, stopUnaryPlayback]);
 
-  // Automatic Turbo Hands-Free HTTPS VAD Loop (fast endpointing + single-shot audio translate + inline voice)
-  const startHandsFreeVadClip = useCallback(async () => {
-    if (!handsFreeActiveRef.current) return;
-    let stream = mediaStreamRef.current;
-    if (!stream || stream.getAudioTracks().every((t) => t.readyState !== "live")) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        mediaStreamRef.current = stream;
-      } catch {
-        setErrorMsg("Microphone access is needed for live translation.");
-        stopSession();
-        return;
-      }
-    }
+  // Persistent always-on, completely silent face-to-face interpreter listener (zero OS mic toggling, zero chimes)
+  const startAlwaysOnInterpreterMic = useCallback(async () => {
     if (!handsFreeActiveRef.current) return;
 
-    if (vadIntervalRef.current !== null) {
-      window.clearInterval(vadIntervalRef.current);
-      vadIntervalRef.current = null;
-    }
-
-    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-      ? "audio/webm;codecs=opus"
-      : MediaRecorder.isTypeSupported("audio/webm")
-        ? "audio/webm"
-        : "audio/mp4";
-
-    let recorder: MediaRecorder;
-    try {
-      recorder = new MediaRecorder(stream, { mimeType });
-    } catch {
-      setErrorMsg("Could not start automatic voice capture in this browser.");
-      stopSession();
+    if (alwaysOnMicRef.current?.isActive()) {
+      alwaysOnMicRef.current.setPaused(isMutedRef.current || handsFreeBusyRef.current);
+      setHandsFreePhase("listening");
       return;
     }
-
-    vadRecorderRef.current = recorder;
-    vadChunksRef.current = [];
-    vadForceSendRef.current = false;
-
-    let voiceFrames = 0;
-    let heardSpeech = false;
-    let lastSpeechAt = Date.now();
-    const clipStartedAt = Date.now();
-    let silentRecycle = false;
 
     setHandsFreePhase("listening");
 
-    recorder.ondataavailable = (ev) => {
-      if (ev.data.size > 0) {
-        vadChunksRef.current.push(ev.data);
-      }
-    };
-
-    const scheduleNextClip = (delayMs: number) => {
-      if (!handsFreeActiveRef.current) return;
-      if (vadResumeTimerRef.current !== null) {
-        window.clearTimeout(vadResumeTimerRef.current);
-      }
-      vadResumeTimerRef.current = window.setTimeout(() => {
-        vadResumeTimerRef.current = null;
-        if (handsFreeActiveRef.current) {
-          startHandsFreeVadClip();
-        }
-      }, delayMs);
-    };
-
-    recorder.onstop = async () => {
-      if (vadIntervalRef.current !== null) {
-        window.clearInterval(vadIntervalRef.current);
-        vadIntervalRef.current = null;
-      }
-      if (!handsFreeActiveRef.current) return;
-
-      if (silentRecycle || (!heardSpeech && !vadForceSendRef.current)) {
-        scheduleNextClip(80);
-        return;
-      }
-
-      const blob = new Blob(vadChunksRef.current, { type: mimeType });
-      if (blob.size < 400) {
-        scheduleNextClip(120);
-        return;
-      }
-
-      setHandsFreePhase("interpreting");
-      if (autoSpeakRef.current) {
-        startKeepAliveAudio("Jogi Jarvis is translating…");
-      }
-
-      try {
-        const audioBase64 = await blobToBase64(blob);
-        const recent = entriesRef.current.slice(-4);
-        const recentContext: Array<{
-          originalText: string;
-          translatedText: string;
-        }> = [];
-        for (let i = 0; i < recent.length; i += 1) {
-          const e = recent[i];
-          if (e.speaker === "interpreter") {
-            recentContext.push({
-              originalText: e.secondaryText || "",
-              translatedText: e.text,
-            });
-          }
-        }
-
-        const activeDirection =
-          turnModeRef.current === "them"
-            ? "them_to_me"
-            : turnModeRef.current === "me"
-              ? "me_to_them"
-              : "auto_conversation";
-
-        const res = await fetch("/api/translate/conversation", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            audioBase64,
-            audioMimeType: mimeType.split(";")[0],
-            myLanguage: myLangRef.current,
-            otherLanguage: otherLangRef.current,
-            lastOtherLanguage: lastDetectedOtherRef.current,
-            direction: activeDirection,
-            sameLanguageAnswer: sameLangRef.current,
-            recentContext,
-            fastMode: true,
-            includeAudio: autoSpeakRef.current,
-            voiceName: profile.voiceName,
-          }),
-        });
-        const data = (await res.json()) as {
-          empty?: boolean;
-          originalText?: string;
-          detectedLanguage?: string;
-          targetLanguage?: string;
-          translatedText?: string;
-          pronunciation?: string;
-          speakerSide?: "me" | "them";
-          suggestedReplies?: string[];
-          audioBase64?: string;
-          audioMimeType?: string;
-          error?: string;
-        };
-
+    const mic = new AlwaysOnSilentMic({
+      silenceMs: 640,
+      maxUtteranceMs: 15000,
+      minSpeechMs: 220,
+      preRollMs: 550,
+      baseThreshold: 0.016,
+      onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
-
-        if (!res.ok) {
-          throw new Error(data.error || "Could not interpret right now.");
-        }
-
-        if (data.empty || !data.translatedText) {
-          stopUnaryPlayback();
-          scheduleNextClip(140);
+        setAudioLevel(isMutedRef.current ? 0 : level);
+      },
+      onSpeechStart: () => {
+        if (!handsFreeActiveRef.current || isMutedRef.current || handsFreeBusyRef.current) return;
+        setHandsFreePhase("hearing");
+      },
+      onError: (msg) => {
+        setErrorMsg(msg);
+        stopSession();
+      },
+      onUtterance: async ({ audioBase64, mimeType }) => {
+        if (!handsFreeActiveRef.current || isMutedRef.current || handsFreeBusyRef.current) {
           return;
         }
 
-        const resolvedSide: "me" | "them" =
-          data.speakerSide ||
-          (activeDirection === "me_to_them" ? "me" : "them");
-
-        // Lock the other person's language immediately so replies go back in their exact language
-        if (
-          resolvedSide === "them" &&
-          data.detectedLanguage &&
-          data.detectedLanguage.toLowerCase() !== "auto-detect" &&
-          data.detectedLanguage.toLowerCase() !== myLangRef.current.toLowerCase()
-        ) {
-          lastDetectedOtherRef.current = data.detectedLanguage;
-          setLastDetectedOtherLang(data.detectedLanguage);
-        } else if (
-          resolvedSide === "me" &&
-          !lastDetectedOtherRef.current &&
-          data.targetLanguage &&
-          data.targetLanguage.toLowerCase() !== myLangRef.current.toLowerCase()
-        ) {
-          lastDetectedOtherRef.current = data.targetLanguage;
-          setLastDetectedOtherLang(data.targetLanguage);
-        }
-
-        const detLang = data.detectedLanguage || (resolvedSide === "me" ? myLangRef.current : "Detected");
-        const tgtLang = data.targetLanguage || myLangRef.current;
-        const metaLabel =
-          resolvedSide === "them"
-            ? `Other Person (${detLang}) → Explained to You (${tgtLang})`
-            : `You (${detLang}) → Spoken to Them (${tgtLang})`;
-
-        const nowTime = new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        });
-        const newEntry: InterpreterEntry = {
-          id: `tr-${Date.now()}`,
-          speaker: "interpreter",
-          speakerSide: resolvedSide,
-          text: data.translatedText,
-          secondaryText: data.originalText,
-          pronunciation: data.pronunciation || "",
-          metaLabel,
-          targetLanguage: tgtLang,
-          suggestedReplies: Array.isArray(data.suggestedReplies)
-            ? data.suggestedReplies
-            : [],
-          timestamp: nowTime,
-        };
-        setEntries((prev) => [...prev, newEntry]);
-
-        const nowMs = Date.now();
-        if (nowMs - lastStudyAwardAtRef.current >= 30_000) {
-          lastStudyAwardAtRef.current = nowMs;
-          onStudySessionComplete?.(profile.id, "Live translation conversation");
-        }
-
-        if (autoSpeakRef.current && newEntry.text) {
-          setHandsFreePhase("speaking");
-          const inlineAudio = data.audioBase64
-            ? { base64: data.audioBase64, mimeType: data.audioMimeType || "audio/wav" }
-            : null;
-          void speakEntryAudio(
-            newEntry.id,
-            newEntry.text,
-            newEntry.targetLanguage || myLangRef.current,
-            true,
-            () => {
-              if (handsFreeActiveRef.current) {
-                scheduleNextClip(140);
-              }
-            },
-            inlineAudio
-          );
-        } else {
-          stopUnaryPlayback();
-          scheduleNextClip(160);
-        }
-      } catch (err) {
-        stopUnaryPlayback();
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : "Live interpretation paused briefly."
-        );
-        scheduleNextClip(650);
-      }
-    };
-
-    try {
-      recorder.start();
-    } catch {
-      scheduleNextClip(350);
-      return;
-    }
-
-    // Fast 50ms RMS speech detector with 620ms silence endpointing for crisp face-to-face speed
-    try {
-      if (!vadCtxRef.current || vadCtxRef.current.state === "closed") {
-        vadCtxRef.current = new AudioContext();
-      }
-      if (vadCtxRef.current.state === "suspended") {
-        void vadCtxRef.current.resume();
-      }
-      const source = vadCtxRef.current.createMediaStreamSource(stream);
-      const analyser = vadCtxRef.current.createAnalyser();
-      analyser.fftSize = 1024;
-      source.connect(analyser);
-      const buf = new Float32Array(analyser.fftSize);
-
-      vadIntervalRef.current = window.setInterval(() => {
-        if (
-          !handsFreeActiveRef.current ||
-          !vadRecorderRef.current ||
-          vadRecorderRef.current.state !== "recording"
-        ) {
-          return;
-        }
-        if (isMutedRef.current) {
-          setAudioLevel(0);
-          return;
-        }
-        analyser.getFloatTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i += 1) {
-          sum += buf[i] * buf[i];
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        setAudioLevel((prev) => prev * 0.55 + Math.min(1, rms * 6.0) * 0.45);
-
-        const now = Date.now();
-        if (rms > 0.014) {
-          voiceFrames += 1;
-          lastSpeechAt = now;
-          if (voiceFrames >= 2 && !heardSpeech) {
-            heardSpeech = true;
-            setHandsFreePhase("hearing");
-          }
-        }
-
-        if (
-          (heardSpeech && now - lastSpeechAt >= 620) ||
-          (heardSpeech && now - clipStartedAt >= 15000)
-        ) {
-          if (vadRecorderRef.current.state === "recording") {
-            vadRecorderRef.current.stop();
-          }
-          return;
-        }
-
-        // Recycle quiet buffer every 9s so memory stays tiny
-        if (!heardSpeech && now - clipStartedAt >= 9000) {
-          silentRecycle = true;
-          if (vadRecorderRef.current.state === "recording") {
-            vadRecorderRef.current.stop();
-          }
-        }
-      }, 50);
-    } catch {
-      // Fallback: 5-second auto turn if AudioContext fails
-      vadIntervalRef.current = window.setInterval(() => {
-        if (vadRecorderRef.current?.state === "recording") {
-          vadForceSendRef.current = true;
-          vadRecorderRef.current.stop();
-        }
-      }, 5000);
-    }
-  }, [
-    onStudySessionComplete,
-    profile.id,
-    profile.voiceName,
-    speakEntryAudio,
-    startKeepAliveAudio,
-    stopSession,
-    stopUnaryPlayback,
-  ]);
-
-  // Zero-quota native browser SpeechRecognition interpreter loop (routes text through multi-provider llmGateway!)
-  const startHandsFreeSpeechRecTurn = useCallback(() => {
-    if (!handsFreeActiveRef.current) return;
-    const SpeechRecCtor = getBrowserSpeechRecognitionCtor();
-    if (!SpeechRecCtor) {
-      void startHandsFreeVadClip();
-      return;
-    }
-
-    if (handsFreeSpeechRecRef.current) {
-      const old = handsFreeSpeechRecRef.current;
-      handsFreeSpeechRecRef.current = null;
-      old.onend = null;
-      old.onerror = null;
-      try {
-        old.abort();
-      } catch {
-        // ignore
-      }
-    }
-
-    const scheduleNext = (delayMs: number) => {
-      if (!handsFreeActiveRef.current) return;
-      if (vadResumeTimerRef.current !== null) {
-        window.clearTimeout(vadResumeTimerRef.current);
-      }
-      vadResumeTimerRef.current = window.setTimeout(() => {
-        vadResumeTimerRef.current = null;
-        if (handsFreeActiveRef.current) {
-          startHandsFreeSpeechRecTurn();
-        }
-      }, delayMs);
-    };
-
-    try {
-      const rec = new SpeechRecCtor();
-      const targetHintLang =
-        turnModeRef.current === "me"
-          ? myLangRef.current
-          : turnModeRef.current === "them" && otherLangRef.current !== "Auto-Detect"
-            ? otherLangRef.current
-            : lastDetectedOtherRef.current || myLangRef.current;
-      rec.lang = resolveSpeechRecLocale(targetHintLang);
-      rec.continuous = false;
-      rec.interimResults = true;
-      rec.maxAlternatives = 1;
-
-      let finalCaptured = "";
-      let latestInterim = "";
-      let handledError = false;
-
-      rec.onstart = () => {
-        if (!handsFreeActiveRef.current) return;
-        setHandsFreePhase("listening");
-        setAudioLevel(0.2);
-      };
-
-      rec.onresult = (ev) => {
-        if (!handsFreeActiveRef.current || isMutedRef.current) return;
-        let interim = "";
-        for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
-          const result = ev.results[i];
-          const text = result?.[0]?.transcript || "";
-          if (result.isFinal) {
-            finalCaptured = `${finalCaptured} ${text}`.trim();
-          } else {
-            interim = `${interim} ${text}`.trim();
-          }
-        }
-        latestInterim = interim;
-        if (finalCaptured || interim) {
-          setHandsFreePhase("hearing");
-          setAudioLevel(0.6);
-        }
-      };
-
-      rec.onerror = (ev) => {
-        if (!handsFreeActiveRef.current) return;
-        const code = ev.error || "";
-        if (code === "no-speech" || code === "aborted") return;
-        if (
-          code === "service-not-allowed" ||
-          code === "network" ||
-          code === "audio-capture"
-        ) {
-          handledError = true;
-          handsFreeSpeechRecRef.current = null;
-          void startHandsFreeVadClip();
-        }
-      };
-
-      rec.onend = async () => {
-        if (handsFreeSpeechRecRef.current === rec) {
-          handsFreeSpeechRecRef.current = null;
-        }
-        if (handledError || !handsFreeActiveRef.current) return;
-
-        const spoken = (finalCaptured || latestInterim).trim();
-        setAudioLevel(0.1);
-        if (!spoken || isMutedRef.current) {
-          scheduleNext(200);
-          return;
-        }
-
+        handsFreeBusyRef.current = true;
+        // Keep hardware mic steadily ON & silent — pause detection only while translating/speaking
+        mic.setPaused(true);
         setHandsFreePhase("interpreting");
+
+        if (autoSpeakRef.current) {
+          startKeepAliveAudio("Jogi Jarvis is translating…");
+        }
+
+        const resumeSilently = (suppressMs = 420) => {
+          handsFreeBusyRef.current = false;
+          if (!handsFreeActiveRef.current) return;
+          setHandsFreePhase("listening");
+          mic.suppressForMs(suppressMs);
+          mic.setPaused(isMutedRef.current);
+        };
+
         try {
           const recent = entriesRef.current.slice(-4);
           const recentContext: Array<{
             originalText: string;
             translatedText: string;
           }> = [];
-          for (const e of recent) {
+          for (let i = 0; i < recent.length; i += 1) {
+            const e = recent[i];
             if (e.speaker === "interpreter") {
               recentContext.push({
                 originalText: e.secondaryText || "",
@@ -1127,7 +703,8 @@ export function TranslateView({
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              text: spoken,
+              audioBase64,
+              audioMimeType: mimeType,
               myLanguage: myLangRef.current,
               otherLanguage: otherLangRef.current,
               lastOtherLanguage: lastDetectedOtherRef.current,
@@ -1135,7 +712,7 @@ export function TranslateView({
               sameLanguageAnswer: sameLangRef.current,
               recentContext,
               fastMode: true,
-              includeAudio: false,
+              includeAudio: autoSpeakRef.current,
               voiceName: profile.voiceName,
             }),
           });
@@ -1148,15 +725,20 @@ export function TranslateView({
             pronunciation?: string;
             speakerSide?: "me" | "them";
             suggestedReplies?: string[];
+            audioBase64?: string;
+            audioMimeType?: string;
             error?: string;
           };
 
           if (!handsFreeActiveRef.current) return;
+
           if (!res.ok) {
             throw new Error(data.error || "Could not interpret right now.");
           }
+
           if (data.empty || !data.translatedText) {
-            scheduleNext(160);
+            stopUnaryPlayback();
+            resumeSilently(180);
             return;
           }
 
@@ -1164,6 +746,7 @@ export function TranslateView({
             data.speakerSide ||
             (activeDirection === "me_to_them" ? "me" : "them");
 
+          // Lock the other person's language immediately so replies go back in their exact language
           if (
             resolvedSide === "them" &&
             data.detectedLanguage &&
@@ -1200,7 +783,7 @@ export function TranslateView({
             speaker: "interpreter",
             speakerSide: resolvedSide,
             text: data.translatedText,
-            secondaryText: data.originalText || spoken,
+            secondaryText: data.originalText,
             pronunciation: data.pronunciation || "",
             metaLabel,
             targetLanguage: tgtLang,
@@ -1219,43 +802,57 @@ export function TranslateView({
 
           if (autoSpeakRef.current && newEntry.text) {
             setHandsFreePhase("speaking");
+            const inlineAudio = data.audioBase64
+              ? {
+                  base64: data.audioBase64,
+                  mimeType: data.audioMimeType || "audio/wav",
+                }
+              : null;
             void speakEntryAudio(
               newEntry.id,
               newEntry.text,
               newEntry.targetLanguage || myLangRef.current,
               true,
               () => {
-                if (handsFreeActiveRef.current) {
-                  scheduleNext(180);
-                }
+                resumeSilently(440);
               },
-              null
+              inlineAudio
             );
           } else {
-            scheduleNext(160);
+            stopUnaryPlayback();
+            resumeSilently(200);
           }
         } catch (err) {
+          stopUnaryPlayback();
           setErrorMsg(
-            err instanceof Error ? err.message : "Live translation paused briefly."
+            err instanceof Error
+              ? err.message
+              : "Live interpretation paused briefly."
           );
-          scheduleNext(800);
+          resumeSilently(500);
         }
-      };
+      },
+    });
 
-      handsFreeSpeechRecRef.current = rec;
-      rec.start();
-    } catch {
-      void startHandsFreeVadClip();
+    alwaysOnMicRef.current = mic;
+    const adoptedStream = await mic.start(mediaStreamRef.current);
+    if (adoptedStream) {
+      mediaStreamRef.current = adoptedStream;
+      mic.setPaused(isMutedRef.current || handsFreeBusyRef.current);
+    } else if (alwaysOnMicRef.current === mic) {
+      alwaysOnMicRef.current = null;
     }
   }, [
     onStudySessionComplete,
     profile.id,
     profile.voiceName,
     speakEntryAudio,
-    startHandsFreeVadClip,
+    startKeepAliveAudio,
+    stopSession,
+    stopUnaryPlayback,
   ]);
 
-  // Seamlessly switch to Hands-Free Interpreter (uses zero-quota SpeechRecognition first, releasing getUserMedia to prevent mobile mic lock)
+  // Seamlessly switch to Always-On Silent Hands-Free Interpreter WITHOUT stopping/toggling mediaStreamRef
   const activateHandsFreeFallback = useCallback(
     (notice?: string) => {
       if (rafRef.current !== null) {
@@ -1285,22 +882,14 @@ export function TranslateView({
         }
       }
 
-      const useSpeechRec = Boolean(getBrowserSpeechRecognitionCtor());
-      if (useSpeechRec) {
-        // Release getUserMedia stream so Android/iOS hardware mic is free for native SpeechRecognition
-        if (mediaStreamRef.current) {
-          mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-          mediaStreamRef.current = null;
-        }
-      }
-
       setErrorMsg(null);
       setTransport("handsfree-https");
       setStatus("connected");
       handsFreeActiveRef.current = true;
+      handsFreeBusyRef.current = false;
       setInfoMsg(
         notice ||
-          "Fast Hands-Free Interpreter active — listens to the other person, explains to you immediately, and translates your reply back in their exact language."
+          "Always-On Silent Interpreter active — microphone stays steadily on and silent while translating both sides."
       );
       if (timerRef.current === null) {
         timerRef.current = window.setInterval(() => {
@@ -1308,17 +897,9 @@ export function TranslateView({
         }, 1000);
       }
 
-      if (useSpeechRec) {
-        window.setTimeout(() => {
-          if (handsFreeActiveRef.current) {
-            startHandsFreeSpeechRecTurn();
-          }
-        }, 180);
-      } else {
-        void startHandsFreeVadClip();
-      }
+      void startAlwaysOnInterpreterMic();
     },
-    [startHandsFreeSpeechRecTurn, startHandsFreeVadClip]
+    [startAlwaysOnInterpreterMic]
   );
 
   // Start Real-Time Gemini Live Human Interpreter (with instant Turbo Hands-Free VAD auto-fallback)
@@ -1606,23 +1187,19 @@ export function TranslateView({
       }
 
       if (status === "connected" && transport === "handsfree-https") {
-        if (
-          vadRecorderRef.current &&
-          vadRecorderRef.current.state === "recording" &&
-          handsFreePhase === "hearing"
-        ) {
-          vadForceSendRef.current = true;
-          vadRecorderRef.current.stop();
-        } else if (handsFreeActiveRef.current && handsFreePhase !== "interpreting") {
-          cleanupHandsFreeVad();
-          startHandsFreeVadClip();
+        if (handsFreePhase === "hearing" && alwaysOnMicRef.current?.flushNow()) {
+          return;
+        }
+        if (handsFreeActiveRef.current && handsFreePhase !== "interpreting") {
+          handsFreeBusyRef.current = false;
+          setHandsFreePhase("listening");
+          alwaysOnMicRef.current?.suppressForMs(140);
+          alwaysOnMicRef.current?.setPaused(isMutedRef.current);
         }
       }
     },
     [
-      cleanupHandsFreeVad,
       handsFreePhase,
-      startHandsFreeVadClip,
       startLiveInterpreter,
       status,
       stopUnaryPlayback,
@@ -2194,10 +1771,7 @@ export function TranslateView({
                 <button
                   type="button"
                   onClick={() => {
-                    vadForceSendRef.current = true;
-                    if (vadRecorderRef.current?.state === "recording") {
-                      vadRecorderRef.current.stop();
-                    }
+                    alwaysOnMicRef.current?.flushNow();
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold min-h-[40px] whitespace-nowrap shrink-0"
                 >

@@ -1936,7 +1936,16 @@ export function AssistantView({
     stopPlayback();
     speechRecManualStopRef.current = false;
 
-    // Primary path: native zero-quota browser SpeechRecognition (instant live listening on mobile & desktop, immune to 429 quota)
+    // Primary path when online: 100% silent getUserMedia + auto-pause VAD + multi-provider /api/transcribe
+    // (eliminates Android/iOS SpeechRecognizer start/stop chimes and mic toggling)
+    const isOnline =
+      typeof navigator === "undefined" || navigator.onLine !== false;
+    if (isOnline && typeof MediaRecorder !== "undefined") {
+      await startMediaRecorderDictation();
+      return;
+    }
+
+    // Offline / no-MediaRecorder fallback: native browser SpeechRecognition
     const SpeechRecCtor = getBrowserSpeechRecognitionCtor();
     if (SpeechRecCtor) {
       try {
@@ -1987,7 +1996,6 @@ export function AssistantView({
             );
             return;
           }
-          // Fall back seamlessly to MediaRecorder + /api/transcribe if browser speech service is unavailable
           fellBackToRecorder = true;
           stopBrowserSpeechDictation(true);
           setIsRecording(false);
@@ -2018,7 +2026,6 @@ export function AssistantView({
       }
     }
 
-    // Fallback for browsers without Web Speech Recognition (e.g. Firefox)
     await startMediaRecorderDictation();
   };
 
