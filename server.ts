@@ -640,15 +640,16 @@ async function startServer() {
       }
 
       // Optional Groq Whisper free-tier fallback when GROQ_API_KEY is configured
+      const audioBuf = Buffer.from(audioBase64, "base64");
+      const ext = mimeType.includes("mp4")
+        ? "m4a"
+        : mimeType.includes("wav")
+          ? "wav"
+          : "webm";
+
       const groqKey = process.env.GROQ_API_KEY?.trim();
       if (groqKey) {
         try {
-          const audioBuf = Buffer.from(audioBase64, "base64");
-          const ext = mimeType.includes("mp4")
-            ? "m4a"
-            : mimeType.includes("wav")
-              ? "wav"
-              : "webm";
           const form = new FormData();
           form.append(
             "file",
@@ -675,6 +676,39 @@ async function startServer() {
           }
         } catch (groqErr) {
           lastErr = groqErr;
+        }
+      }
+
+      // Optional OpenAI Whisper fallback when OPENAI_API_KEY is configured
+      const openAiKey = process.env.OPENAI_API_KEY?.trim();
+      if (openAiKey) {
+        try {
+          const form = new FormData();
+          form.append(
+            "file",
+            new Blob([audioBuf], { type: mimeType }),
+            `voice.${ext}`
+          );
+          form.append("model", "gpt-4o-mini-transcribe");
+          form.append("response_format", "json");
+
+          const oaRes = await fetch(
+            "https://api.openai.com/v1/audio/transcriptions",
+            {
+              method: "POST",
+              headers: { Authorization: `Bearer ${openAiKey}` },
+              body: form,
+            }
+          );
+          if (oaRes.ok) {
+            const oaData = (await oaRes.json()) as { text?: string };
+            const transcript = (oaData.text || "").trim();
+            if (transcript) {
+              return res.json({ transcript, model: "openai-gpt-4o-mini-transcribe" });
+            }
+          }
+        } catch (oaErr) {
+          lastErr = oaErr;
         }
       }
 

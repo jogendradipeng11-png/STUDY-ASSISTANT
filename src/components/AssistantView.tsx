@@ -57,6 +57,11 @@ import {
   type WakeLockHandle,
 } from "../utils/backgroundAudio";
 import {
+  getBrowserSpeechRecognitionCtor,
+  resolveSpeechRecLocale,
+  type BrowserSpeechRecognition,
+} from "../utils/speechRecognition";
+import {
   downloadGeneratedScript,
   formatAlarmTime,
   parseMobileActions,
@@ -310,9 +315,13 @@ export function AssistantView({
   const [autoRunActions, setAutoRunActions] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Voice dictation state (+ lightweight silence auto-stop when Auto-Speak is ON)
+  // Voice dictation state (browser SpeechRecognition primary + MediaRecorder VAD fallback)
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
+  const speechRecManualStopRef = useRef(false);
+  const voiceAskedTurnRef = useRef(false);
+  const ttsCooldownUntilRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const micVadIntervalRef = useRef<number | null>(null);
@@ -814,9 +823,18 @@ export function AssistantView({
     setLoadingTtsId(messageId);
     setErrorMsg(null);
 
-    // Offline immediate browser voice playback (no 15s wait for /api/tts)
-    if (typeof navigator !== "undefined" && !navigator.onLine) {
+    // Offline or recent Gemini TTS quota cooldown -> immediate free browser voice playback (zero delay)
+    if (
+      (typeof navigator !== "undefined" && !navigator.onLine) ||
+      Date.now() < ttsCooldownUntilRef.current
+    ) {
       window.clearTimeout(timeoutId);
+      if (audioElRef.current) {
+        audioElRef.current.onended = null;
+        audioElRef.current.onerror = null;
+        audioElRef.current.loop = false;
+        audioElRef.current.pause();
+      }
       const ok = speakWithBrowserFallback(messageId, text, myToken);
       if (!ok) {
         setLoadingTtsId(null);
@@ -841,6 +859,9 @@ export function AssistantView({
       const data = await res.json();
       if (playbackTokenRef.current !== myToken) return;
       if (!res.ok || !data.audioBase64) {
+        if (res.status === 429 || res.status === 402 || res.status === 403) {
+          ttsCooldownUntilRef.current = Date.now() + 10 * 60 * 1000;
+        }
         throw new Error(data.error || "Could not generate speech audio.");
       }
 
@@ -1036,7 +1057,10 @@ export function AssistantView({
       return;
     }
 
-    if (autoSpeakRef.current) {
+    const shouldSpeakReply = autoSpeakRef.current || voiceAskedTurnRef.current;
+    voiceAskedTurnRef.current = false;
+
+    if (shouldSpeakReply) {
       startBackgroundAudioKeepAlive(
         promptText ? `Replying to: ${promptText.slice(0, 48)}` : "Jogi Jarvis is replying…"
       );
@@ -1500,7 +1524,7 @@ export function AssistantView({
           speedMode,
           engine: effectiveRequestEngine,
           stream: true,
-          spokenMode: autoSpeakRef.current,
+          spokenMode: shouldSpeakReply,
         }),
       });
 
@@ -1587,7 +1611,7 @@ export function AssistantView({
       const updatedMessages = [...nextMessages, assistantMsg];
       onUpdateMessages(profile.id, updatedMessages);
 
-      if (autoSpeakRef.current) {
+      if (shouldSpeakReply) {
         void speakText(assistantMsg.id, assistantMsg.content, true);
       }
 
@@ -1748,26 +1772,31 @@ export function AssistantView({
     }
   };
 
-  const handleToggleVoiceDictation = async () => {
-    setErrorMsg(null);
-
-    if (isRecording) {
-      cleanupMicVad();
-      if (autoSpeakRef.current) {
-        unlockAudioElement();
+  const stopBrowserSpeechDictation = (abort = false) => {
+    if (speechRecRef.current) {
+      const rec = speechRecRef.current;
+      speechRecRef.current = null;
+      if (abort) {
+        rec.onstart = null;
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        try {
+          rec.abort();
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
       }
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-        mediaRecorderRef.current.stop();
-      }
-      setIsRecording(false);
-      return;
     }
+  };
 
-    stopPlayback();
-    if (autoSpeakRef.current) {
-      unlockAudioElement();
-    }
-
+  const startMediaRecorderDictation = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -1814,20 +1843,8 @@ export function AssistantView({
           if (data.transcript) {
             const spoken = String(data.transcript).trim();
             if (!spoken) return;
-            const parsedSpoken = parseMobileActions(spoken, profiles);
-            // When Auto-Speak is ON, automatically ask Jogi Jarvis and speak the reply aloud right away!
-            if (
-              autoSpeakRef.current ||
-              (autoRunActions &&
-                (parsedSpoken.appCommand ||
-                  parsedSpoken.autoAlarm ||
-                  parsedSpoken.actions.length > 0))
-            ) {
-              void handleSend(spoken);
-            } else {
-              setInput((prev) => (prev ? `${prev} ${spoken}` : spoken));
-              textareaRef.current?.focus();
-            }
+            voiceAskedTurnRef.current = true;
+            void handleSend(spoken);
           }
         } catch (err) {
           setErrorMsg(
@@ -1842,61 +1859,167 @@ export function AssistantView({
       recorder.start();
       setIsRecording(true);
 
-      // When Auto-Speak is ON, auto-detect natural pause after user speaks so Jogi Jarvis replies automatically
-      if (autoSpeakRef.current) {
-        try {
-          const vadCtx = new AudioContext();
-          micVadCtxRef.current = vadCtx;
-          const src = vadCtx.createMediaStreamSource(stream);
-          const analyser = vadCtx.createAnalyser();
-          analyser.fftSize = 1024;
-          src.connect(analyser);
-          const samples = new Float32Array(analyser.fftSize);
+      // Auto-detect natural pause after user speaks so Jogi Jarvis replies automatically
+      try {
+        const vadCtx = new AudioContext();
+        micVadCtxRef.current = vadCtx;
+        const src = vadCtx.createMediaStreamSource(stream);
+        const analyser = vadCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+        const samples = new Float32Array(analyser.fftSize);
 
-          let voiceFrames = 0;
-          let heardSpeech = false;
-          let lastSpeechAt = Date.now();
-          const startedAt = Date.now();
+        let voiceFrames = 0;
+        let heardSpeech = false;
+        let lastSpeechAt = Date.now();
+        const startedAt = Date.now();
 
-          micVadIntervalRef.current = window.setInterval(() => {
-            if (!mediaRecorderRef.current || mediaRecorderRef.current.state !== "recording") {
-              cleanupMicVad();
-              return;
+        micVadIntervalRef.current = window.setInterval(() => {
+          if (!mediaRecorderRef.current || mediaRecorderRef.current.state !== "recording") {
+            cleanupMicVad();
+            return;
+          }
+          analyser.getFloatTimeDomainData(samples);
+          let sum = 0;
+          for (let i = 0; i < samples.length; i += 1) {
+            sum += samples[i] * samples[i];
+          }
+          const rms = Math.sqrt(sum / samples.length);
+          const now = Date.now();
+          if (rms > 0.018) {
+            voiceFrames += 1;
+            lastSpeechAt = now;
+            if (voiceFrames >= 3) {
+              heardSpeech = true;
             }
-            analyser.getFloatTimeDomainData(samples);
-            let sum = 0;
-            for (let i = 0; i < samples.length; i += 1) {
-              sum += samples[i] * samples[i];
+          }
+          if (
+            (heardSpeech && now - lastSpeechAt >= 1500) ||
+            now - startedAt >= 22000
+          ) {
+            cleanupMicVad();
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+              mediaRecorderRef.current.stop();
             }
-            const rms = Math.sqrt(sum / samples.length);
-            const now = Date.now();
-            if (rms > 0.018) {
-              voiceFrames += 1;
-              lastSpeechAt = now;
-              if (voiceFrames >= 3) {
-                heardSpeech = true;
-              }
-            }
-            // Auto-send after 1.7s pause once user finished speaking (or 22s cap)
-            if (
-              (heardSpeech && now - lastSpeechAt >= 1700) ||
-              now - startedAt >= 22000
-            ) {
-              cleanupMicVad();
-              if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
-                mediaRecorderRef.current.stop();
-              }
-            }
-          }, 90);
-        } catch {
-          // If AudioContext VAD isn't available, manual tap-to-stop still works seamlessly
-        }
+          }
+        }, 90);
+      } catch {
+        // Manual tap-to-stop still works seamlessly
       }
     } catch {
+      setIsRecording(false);
       setErrorMsg(
         "Microphone permission was denied. Please allow microphone access in your browser to speak to Jogi Jarvis."
       );
     }
+  };
+
+  const handleToggleVoiceDictation = async () => {
+    setErrorMsg(null);
+    // Unlock both HTML5 audio & browser speechSynthesis inside the user tap gesture so mobile speakers always play the answer aloud
+    unlockBrowserSpeech();
+    unlockAudioElement();
+
+    if (isRecording) {
+      speechRecManualStopRef.current = true;
+      cleanupMicVad();
+      if (speechRecRef.current) {
+        stopBrowserSpeechDictation(false);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+      setIsRecording(false);
+      return;
+    }
+
+    stopPlayback();
+    speechRecManualStopRef.current = false;
+
+    // Primary path: native zero-quota browser SpeechRecognition (instant live listening on mobile & desktop, immune to 429 quota)
+    const SpeechRecCtor = getBrowserSpeechRecognitionCtor();
+    if (SpeechRecCtor) {
+      try {
+        const rec = new SpeechRecCtor();
+        rec.lang = resolveSpeechRecLocale(activeLanguage);
+        rec.continuous = false;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+
+        const baseInput = input.trim();
+        let finalCaptured = "";
+        let latestInterim = "";
+        let fellBackToRecorder = false;
+
+        rec.onstart = () => {
+          setIsRecording(true);
+        };
+
+        rec.onresult = (ev) => {
+          let interim = "";
+          for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+            const result = ev.results[i];
+            const text = result?.[0]?.transcript || "";
+            if (result.isFinal) {
+              finalCaptured = `${finalCaptured} ${text}`.trim();
+            } else {
+              interim = `${interim} ${text}`.trim();
+            }
+          }
+          latestInterim = interim;
+          const livePreview = `${finalCaptured} ${interim}`.trim();
+          if (livePreview) {
+            setInput(baseInput ? `${baseInput} ${livePreview}` : livePreview);
+          }
+        };
+
+        rec.onerror = (ev) => {
+          const code = ev.error || "";
+          if (code === "aborted") return;
+          if (code === "no-speech") {
+            setIsRecording(false);
+            return;
+          }
+          if (code === "not-allowed") {
+            setIsRecording(false);
+            setErrorMsg(
+              "Microphone permission was denied. Please allow microphone access in your browser to speak to Jogi Jarvis."
+            );
+            return;
+          }
+          // Fall back seamlessly to MediaRecorder + /api/transcribe if browser speech service is unavailable
+          fellBackToRecorder = true;
+          stopBrowserSpeechDictation(true);
+          setIsRecording(false);
+          void startMediaRecorderDictation();
+        };
+
+        rec.onend = () => {
+          if (speechRecRef.current === rec) {
+            speechRecRef.current = null;
+          }
+          setIsRecording(false);
+          if (fellBackToRecorder) return;
+
+          const spoken = (finalCaptured || latestInterim).trim();
+          if (!spoken) return;
+          const combinedPrompt = baseInput ? `${baseInput} ${spoken}` : spoken;
+          setInput("");
+          voiceAskedTurnRef.current = true;
+          void handleSend(combinedPrompt);
+        };
+
+        speechRecRef.current = rec;
+        rec.start();
+        setIsRecording(true);
+        return;
+      } catch {
+        stopBrowserSpeechDictation(true);
+      }
+    }
+
+    // Fallback for browsers without Web Speech Recognition (e.g. Firefox)
+    await startMediaRecorderDictation();
   };
 
   const handleImageFile = (file: File | undefined) => {

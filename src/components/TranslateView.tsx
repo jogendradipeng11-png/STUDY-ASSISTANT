@@ -44,6 +44,11 @@ import {
   getReadyLocalModelKey,
   isLocalBrowserEnginePreferred,
 } from "../utils/localLlm";
+import {
+  getBrowserSpeechRecognitionCtor,
+  resolveSpeechRecLocale,
+  type BrowserSpeechRecognition,
+} from "../utils/speechRecognition";
 
 type SessionStatus = "idle" | "connecting" | "connected" | "error";
 type TransportMode = "live-ws" | "handsfree-https";
@@ -177,8 +182,9 @@ export function TranslateView({
   // Live transcript sealing ref so each speaker turn starts a clean card
   const sealNextLiveTurnRef = useRef(true);
 
-  // Hands-free HTTPS VAD fallback refs
+  // Hands-free HTTPS VAD & zero-quota SpeechRecognition fallback refs
   const handsFreeActiveRef = useRef(false);
+  const handsFreeSpeechRecRef = useRef<BrowserSpeechRecognition | null>(null);
   const vadCtxRef = useRef<AudioContext | null>(null);
   const vadIntervalRef = useRef<number | null>(null);
   const vadResumeTimerRef = useRef<number | null>(null);
@@ -559,6 +565,19 @@ export function TranslateView({
   );
 
   const cleanupHandsFreeVad = useCallback(() => {
+    if (handsFreeSpeechRecRef.current) {
+      const rec = handsFreeSpeechRecRef.current;
+      handsFreeSpeechRecRef.current = null;
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // ignore
+      }
+    }
     if (vadIntervalRef.current !== null) {
       window.clearInterval(vadIntervalRef.current);
       vadIntervalRef.current = null;
@@ -639,10 +658,26 @@ export function TranslateView({
   }, [cleanupHandsFreeVad, releaseWakeLock, stopUnaryPlayback]);
 
   // Automatic Turbo Hands-Free HTTPS VAD Loop (fast endpointing + single-shot audio translate + inline voice)
-  const startHandsFreeVadClip = useCallback(() => {
+  const startHandsFreeVadClip = useCallback(async () => {
     if (!handsFreeActiveRef.current) return;
-    const stream = mediaStreamRef.current;
-    if (!stream) return;
+    let stream = mediaStreamRef.current;
+    if (!stream || stream.getAudioTracks().every((t) => t.readyState !== "live")) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        mediaStreamRef.current = stream;
+      } catch {
+        setErrorMsg("Microphone access is needed for live translation.");
+        stopSession();
+        return;
+      }
+    }
+    if (!handsFreeActiveRef.current) return;
 
     if (vadIntervalRef.current !== null) {
       window.clearInterval(vadIntervalRef.current);
@@ -961,13 +996,268 @@ export function TranslateView({
     stopUnaryPlayback,
   ]);
 
-  // Seamlessly switch to Turbo Hands-Free VAD without closing the microphone
+  // Zero-quota native browser SpeechRecognition interpreter loop (routes text through multi-provider llmGateway!)
+  const startHandsFreeSpeechRecTurn = useCallback(() => {
+    if (!handsFreeActiveRef.current) return;
+    const SpeechRecCtor = getBrowserSpeechRecognitionCtor();
+    if (!SpeechRecCtor) {
+      void startHandsFreeVadClip();
+      return;
+    }
+
+    if (handsFreeSpeechRecRef.current) {
+      const old = handsFreeSpeechRecRef.current;
+      handsFreeSpeechRecRef.current = null;
+      old.onend = null;
+      old.onerror = null;
+      try {
+        old.abort();
+      } catch {
+        // ignore
+      }
+    }
+
+    const scheduleNext = (delayMs: number) => {
+      if (!handsFreeActiveRef.current) return;
+      if (vadResumeTimerRef.current !== null) {
+        window.clearTimeout(vadResumeTimerRef.current);
+      }
+      vadResumeTimerRef.current = window.setTimeout(() => {
+        vadResumeTimerRef.current = null;
+        if (handsFreeActiveRef.current) {
+          startHandsFreeSpeechRecTurn();
+        }
+      }, delayMs);
+    };
+
+    try {
+      const rec = new SpeechRecCtor();
+      const targetHintLang =
+        turnModeRef.current === "me"
+          ? myLangRef.current
+          : turnModeRef.current === "them" && otherLangRef.current !== "Auto-Detect"
+            ? otherLangRef.current
+            : lastDetectedOtherRef.current || myLangRef.current;
+      rec.lang = resolveSpeechRecLocale(targetHintLang);
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      let finalCaptured = "";
+      let latestInterim = "";
+      let handledError = false;
+
+      rec.onstart = () => {
+        if (!handsFreeActiveRef.current) return;
+        setHandsFreePhase("listening");
+        setAudioLevel(0.2);
+      };
+
+      rec.onresult = (ev) => {
+        if (!handsFreeActiveRef.current || isMutedRef.current) return;
+        let interim = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+          const result = ev.results[i];
+          const text = result?.[0]?.transcript || "";
+          if (result.isFinal) {
+            finalCaptured = `${finalCaptured} ${text}`.trim();
+          } else {
+            interim = `${interim} ${text}`.trim();
+          }
+        }
+        latestInterim = interim;
+        if (finalCaptured || interim) {
+          setHandsFreePhase("hearing");
+          setAudioLevel(0.6);
+        }
+      };
+
+      rec.onerror = (ev) => {
+        if (!handsFreeActiveRef.current) return;
+        const code = ev.error || "";
+        if (code === "no-speech" || code === "aborted") return;
+        if (
+          code === "service-not-allowed" ||
+          code === "network" ||
+          code === "audio-capture"
+        ) {
+          handledError = true;
+          handsFreeSpeechRecRef.current = null;
+          void startHandsFreeVadClip();
+        }
+      };
+
+      rec.onend = async () => {
+        if (handsFreeSpeechRecRef.current === rec) {
+          handsFreeSpeechRecRef.current = null;
+        }
+        if (handledError || !handsFreeActiveRef.current) return;
+
+        const spoken = (finalCaptured || latestInterim).trim();
+        setAudioLevel(0.1);
+        if (!spoken || isMutedRef.current) {
+          scheduleNext(200);
+          return;
+        }
+
+        setHandsFreePhase("interpreting");
+        try {
+          const recent = entriesRef.current.slice(-4);
+          const recentContext: Array<{
+            originalText: string;
+            translatedText: string;
+          }> = [];
+          for (const e of recent) {
+            if (e.speaker === "interpreter") {
+              recentContext.push({
+                originalText: e.secondaryText || "",
+                translatedText: e.text,
+              });
+            }
+          }
+
+          const activeDirection =
+            turnModeRef.current === "them"
+              ? "them_to_me"
+              : turnModeRef.current === "me"
+                ? "me_to_them"
+                : "auto_conversation";
+
+          const res = await fetch("/api/translate/conversation", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: spoken,
+              myLanguage: myLangRef.current,
+              otherLanguage: otherLangRef.current,
+              lastOtherLanguage: lastDetectedOtherRef.current,
+              direction: activeDirection,
+              sameLanguageAnswer: sameLangRef.current,
+              recentContext,
+              fastMode: true,
+              includeAudio: false,
+              voiceName: profile.voiceName,
+            }),
+          });
+          const data = (await res.json()) as {
+            empty?: boolean;
+            originalText?: string;
+            detectedLanguage?: string;
+            targetLanguage?: string;
+            translatedText?: string;
+            pronunciation?: string;
+            speakerSide?: "me" | "them";
+            suggestedReplies?: string[];
+            error?: string;
+          };
+
+          if (!handsFreeActiveRef.current) return;
+          if (!res.ok) {
+            throw new Error(data.error || "Could not interpret right now.");
+          }
+          if (data.empty || !data.translatedText) {
+            scheduleNext(160);
+            return;
+          }
+
+          const resolvedSide: "me" | "them" =
+            data.speakerSide ||
+            (activeDirection === "me_to_them" ? "me" : "them");
+
+          if (
+            resolvedSide === "them" &&
+            data.detectedLanguage &&
+            data.detectedLanguage.toLowerCase() !== "auto-detect" &&
+            data.detectedLanguage.toLowerCase() !== myLangRef.current.toLowerCase()
+          ) {
+            lastDetectedOtherRef.current = data.detectedLanguage;
+            setLastDetectedOtherLang(data.detectedLanguage);
+          } else if (
+            resolvedSide === "me" &&
+            !lastDetectedOtherRef.current &&
+            data.targetLanguage &&
+            data.targetLanguage.toLowerCase() !== myLangRef.current.toLowerCase()
+          ) {
+            lastDetectedOtherRef.current = data.targetLanguage;
+            setLastDetectedOtherLang(data.targetLanguage);
+          }
+
+          const detLang =
+            data.detectedLanguage ||
+            (resolvedSide === "me" ? myLangRef.current : "Detected");
+          const tgtLang = data.targetLanguage || myLangRef.current;
+          const metaLabel =
+            resolvedSide === "them"
+              ? `Other Person (${detLang}) → Explained to You (${tgtLang})`
+              : `You (${detLang}) → Spoken to Them (${tgtLang})`;
+
+          const nowTime = new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          const newEntry: InterpreterEntry = {
+            id: `tr-${Date.now()}`,
+            speaker: "interpreter",
+            speakerSide: resolvedSide,
+            text: data.translatedText,
+            secondaryText: data.originalText || spoken,
+            pronunciation: data.pronunciation || "",
+            metaLabel,
+            targetLanguage: tgtLang,
+            suggestedReplies: Array.isArray(data.suggestedReplies)
+              ? data.suggestedReplies
+              : [],
+            timestamp: nowTime,
+          };
+          setEntries((prev) => [...prev, newEntry]);
+
+          const nowMs = Date.now();
+          if (nowMs - lastStudyAwardAtRef.current >= 30_000) {
+            lastStudyAwardAtRef.current = nowMs;
+            onStudySessionComplete?.(profile.id, "Live translation conversation");
+          }
+
+          if (autoSpeakRef.current && newEntry.text) {
+            setHandsFreePhase("speaking");
+            void speakEntryAudio(
+              newEntry.id,
+              newEntry.text,
+              newEntry.targetLanguage || myLangRef.current,
+              true,
+              () => {
+                if (handsFreeActiveRef.current) {
+                  scheduleNext(180);
+                }
+              },
+              null
+            );
+          } else {
+            scheduleNext(160);
+          }
+        } catch (err) {
+          setErrorMsg(
+            err instanceof Error ? err.message : "Live translation paused briefly."
+          );
+          scheduleNext(800);
+        }
+      };
+
+      handsFreeSpeechRecRef.current = rec;
+      rec.start();
+    } catch {
+      void startHandsFreeVadClip();
+    }
+  }, [
+    onStudySessionComplete,
+    profile.id,
+    profile.voiceName,
+    speakEntryAudio,
+    startHandsFreeVadClip,
+  ]);
+
+  // Seamlessly switch to Hands-Free Interpreter (uses zero-quota SpeechRecognition first, releasing getUserMedia to prevent mobile mic lock)
   const activateHandsFreeFallback = useCallback(
     (notice?: string) => {
-      if (!mediaStreamRef.current) {
-        stopSession();
-        return;
-      }
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -995,6 +1285,15 @@ export function TranslateView({
         }
       }
 
+      const useSpeechRec = Boolean(getBrowserSpeechRecognitionCtor());
+      if (useSpeechRec) {
+        // Release getUserMedia stream so Android/iOS hardware mic is free for native SpeechRecognition
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+          mediaStreamRef.current = null;
+        }
+      }
+
       setErrorMsg(null);
       setTransport("handsfree-https");
       setStatus("connected");
@@ -1008,9 +1307,18 @@ export function TranslateView({
           setElapsedSeconds((s) => s + 1);
         }, 1000);
       }
-      startHandsFreeVadClip();
+
+      if (useSpeechRec) {
+        window.setTimeout(() => {
+          if (handsFreeActiveRef.current) {
+            startHandsFreeSpeechRecTurn();
+          }
+        }, 180);
+      } else {
+        void startHandsFreeVadClip();
+      }
     },
-    [startHandsFreeVadClip, stopSession]
+    [startHandsFreeSpeechRecTurn, startHandsFreeVadClip]
   );
 
   // Start Real-Time Gemini Live Human Interpreter (with instant Turbo Hands-Free VAD auto-fallback)

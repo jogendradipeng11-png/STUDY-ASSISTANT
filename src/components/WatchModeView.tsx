@@ -21,6 +21,12 @@ import type {
   MobileAction,
 } from "../types";
 import { blobToBase64 } from "../utils/audio";
+import { unlockBrowserSpeech } from "../utils/backgroundAudio";
+import {
+  getBrowserSpeechRecognitionCtor,
+  resolveSpeechRecLocale,
+  type BrowserSpeechRecognition,
+} from "../utils/speechRecognition";
 import {
   formatAlarmTime,
   parseMobileActions,
@@ -54,6 +60,7 @@ export function WatchModeView({
     new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
   );
 
+  const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -297,76 +304,165 @@ export function WatchModeView({
   const handleToggleMic = async () => {
     setErrorMsg(null);
     stopAudio();
+    unlockBrowserSpeech();
 
     if (isRecording) {
-      recorderRef.current?.stop();
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
       setIsRecording(false);
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
-      await requestWakeLock();
+    const startMediaFallback = async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        streamRef.current = stream;
+        await requestWakeLock();
 
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : MediaRecorder.isTypeSupported("audio/webm")
-          ? "audio/webm"
-          : "audio/mp4";
+        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : MediaRecorder.isTypeSupported("audio/webm")
+            ? "audio/webm"
+            : "audio/mp4";
 
-      const recorder = new MediaRecorder(stream, { mimeType });
-      chunksRef.current = [];
+        const recorder = new MediaRecorder(stream, { mimeType });
+        chunksRef.current = [];
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunksRef.current.push(ev.data);
-      };
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) chunksRef.current.push(ev.data);
+        };
 
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-        const blob = new Blob(chunksRef.current, { type: mimeType });
-        if (blob.size < 200) {
-          releaseWakeLock();
-          setStatusLabel("Tap mic to ask anything live");
-          return;
-        }
-
-        setIsBusy(true);
-        setStatusLabel("Listening...");
-        try {
-          const audioBase64 = await blobToBase64(blob);
-          const cleanMime = mimeType.split(";")[0];
-          const res = await fetch("/api/transcribe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ audioBase64, mimeType: cleanMime }),
-          });
-          const data = (await res.json()) as {
-            transcript?: string;
-            error?: string;
-          };
-          if (!res.ok || !data.transcript?.trim()) {
-            throw new Error(data.error || "Could not hear clearly. Try again.");
+        recorder.onstop = async () => {
+          stream.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+          const blob = new Blob(chunksRef.current, { type: mimeType });
+          if (blob.size < 200) {
+            releaseWakeLock();
+            setStatusLabel("Tap mic to ask anything live");
+            return;
           }
-          await askLiveWatch("custom", data.transcript.trim(), "Live Answer");
-        } catch (err) {
-          setErrorMsg(
-            err instanceof Error ? err.message : "Voice capture failed."
-          );
-          setStatusLabel("Tap mic to try again");
-          setIsBusy(false);
-          releaseWakeLock();
-        }
-      };
 
-      recorderRef.current = recorder;
-      recorder.start();
-      setIsRecording(true);
-      setStatusLabel("Listening... Tap to stop");
-    } catch {
-      setErrorMsg("Allow microphone permission on your watch/device to speak.");
+          setIsBusy(true);
+          setStatusLabel("Listening...");
+          try {
+            const audioBase64 = await blobToBase64(blob);
+            const cleanMime = mimeType.split(";")[0];
+            const res = await fetch("/api/transcribe", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ audioBase64, mimeType: cleanMime }),
+            });
+            const data = (await res.json()) as {
+              transcript?: string;
+              error?: string;
+            };
+            if (!res.ok || !data.transcript?.trim()) {
+              throw new Error(data.error || "Could not hear clearly. Try again.");
+            }
+            await askLiveWatch("custom", data.transcript.trim(), "Live Answer");
+          } catch (err) {
+            setErrorMsg(
+              err instanceof Error ? err.message : "Voice capture failed."
+            );
+            setStatusLabel("Tap mic to try again");
+            setIsBusy(false);
+            releaseWakeLock();
+          }
+        };
+
+        recorderRef.current = recorder;
+        recorder.start();
+        setIsRecording(true);
+        setStatusLabel("Listening... Tap to stop");
+      } catch {
+        setErrorMsg("Allow microphone permission on your watch/device to speak.");
+      }
+    };
+
+    const SpeechRecCtor = getBrowserSpeechRecognitionCtor();
+    if (SpeechRecCtor) {
+      try {
+        await requestWakeLock();
+        const rec = new SpeechRecCtor();
+        rec.lang = resolveSpeechRecLocale(activeLanguage);
+        rec.continuous = false;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+
+        let finalCaptured = "";
+        let latestInterim = "";
+        let fellBack = false;
+
+        rec.onresult = (ev) => {
+          let interim = "";
+          for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+            const result = ev.results[i];
+            const text = result?.[0]?.transcript || "";
+            if (result.isFinal) {
+              finalCaptured = `${finalCaptured} ${text}`.trim();
+            } else {
+              interim = `${interim} ${text}`.trim();
+            }
+          }
+          latestInterim = interim;
+          const preview = `${finalCaptured} ${interim}`.trim();
+          if (preview) {
+            setStatusLabel(preview);
+          }
+        };
+
+        rec.onerror = (ev) => {
+          const code = ev.error || "";
+          if (code === "aborted" || code === "no-speech") {
+            setIsRecording(false);
+            setStatusLabel("Tap mic to ask anything live");
+            return;
+          }
+          if (code === "not-allowed") {
+            setIsRecording(false);
+            setErrorMsg("Allow microphone permission on your watch/device to speak.");
+            return;
+          }
+          fellBack = true;
+          speechRecRef.current = null;
+          setIsRecording(false);
+          void startMediaFallback();
+        };
+
+        rec.onend = () => {
+          if (speechRecRef.current === rec) {
+            speechRecRef.current = null;
+          }
+          setIsRecording(false);
+          if (fellBack) return;
+          const spoken = (finalCaptured || latestInterim).trim();
+          if (spoken) {
+            void askLiveWatch("custom", spoken, "Live Answer");
+          } else {
+            releaseWakeLock();
+            setStatusLabel("Tap mic to ask anything live");
+          }
+        };
+
+        speechRecRef.current = rec;
+        rec.start();
+        setIsRecording(true);
+        setStatusLabel("Listening... Speak now");
+        return;
+      } catch {
+        // Fall through to MediaRecorder fallback
+      }
     }
+
+    await startMediaFallback();
   };
 
   const handleCopyWatchUrl = async () => {
