@@ -637,11 +637,12 @@ export function TranslateView({
     setHandsFreePhase("listening");
 
     const mic = new AlwaysOnSilentMic({
-      silenceMs: 450,
-      maxUtteranceMs: 15000,
-      minSpeechMs: 200,
-      preRollMs: 480,
-      baseThreshold: 0.016,
+      silenceMs: 300,
+      maxUtteranceMs: 18000,
+      minSpeechMs: 140,
+      preRollMs: 560,
+      baseThreshold: 0.0085,
+      softVoiceBoost: true,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
         setAudioLevel(isMutedRef.current ? 0 : level);
@@ -1048,9 +1049,13 @@ export function TranslateView({
             const inputCtx = new AudioContext({ sampleRate: 16000 });
             inputAudioCtxRef.current = inputCtx;
             const source = inputCtx.createMediaStreamSource(stream);
-            // 2048 samples @ 16kHz = 128ms chunks (2x faster streaming response)
-            const processor = inputCtx.createScriptProcessor(2048, 1, 1);
+            // 1024 samples @ 16kHz = 64ms chunks for ultra-fast live listening and instant barge-in
+            const processor = inputCtx.createScriptProcessor(1024, 1, 1);
             processorRef.current = processor;
+
+            // Smooth automatic soft-voice pre-amp so BOTH quiet/soft speech ("slow sound")
+            // AND fast/loud speech are heard crystal-clearly without clipping
+            let smoothedGain = 1.0;
 
             processor.onaudioprocess = (e) => {
               if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -1065,12 +1070,32 @@ export function TranslateView({
               for (let i = 0; i < channel.length; i += 1) {
                 sum += channel[i] * channel[i];
               }
-              micLevelRef.current = Math.min(
-                1,
-                Math.sqrt(sum / channel.length) * 4.5
-              );
+              const rms = Math.sqrt(sum / channel.length);
 
-              const base64Audio = float32ToPcm16Base64(channel);
+              // Target comfortable speech RMS (~0.095): boost quiet speech up to 3.4x, keep loud speech unclipped
+              let targetGain = 1.0;
+              if (rms > 0.003 && rms < 0.085) {
+                targetGain = Math.min(3.4, 0.095 / rms);
+              } else if (rms >= 0.24) {
+                targetGain = Math.max(0.65, 0.22 / rms);
+              }
+              smoothedGain = smoothedGain * 0.72 + targetGain * 0.28;
+
+              const boosted = new Float32Array(channel.length);
+              for (let i = 0; i < channel.length; i += 1) {
+                const v = channel[i] * smoothedGain;
+                // Smooth soft-knee limiter so rapid loud speech stays crisp and never distorts
+                boosted[i] =
+                  v > 0.92
+                    ? 0.92 + (v - 0.92) * 0.15
+                    : v < -0.92
+                      ? -0.92 + (v + 0.92) * 0.15
+                      : v;
+              }
+
+              micLevelRef.current = Math.min(1, rms * smoothedGain * 4.2);
+
+              const base64Audio = float32ToPcm16Base64(boosted);
               wsRef.current.send(
                 JSON.stringify({ type: "audio", audio: base64Audio })
               );
@@ -1149,7 +1174,9 @@ export function TranslateView({
 
       ws.onclose = () => {
         if (wsRef.current === ws) {
-          stopSession();
+          activateHandsFreeFallback(
+            "Always-On Fast Hands-Free Interpreter active — keep speaking naturally."
+          );
         }
       };
     } catch {
@@ -1474,20 +1501,20 @@ export function TranslateView({
         : "Ready for instant face-to-face live translation";
 
   return (
-    <div className="flex flex-col h-[calc(100vh-4rem)] max-w-5xl mx-auto w-full bg-[#F8FAFC]">
+    <div className="flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100dvh-4rem)] max-w-6xl mx-auto w-full bg-[#F8FAFC]">
       {/* Top Language & Mode Control Header */}
-      <div className="bg-white border-b border-slate-200 px-4 sm:px-6 py-4 space-y-3 shrink-0">
+      <div className="bg-white border-b border-slate-200 px-3.5 sm:px-6 py-2.5 sm:py-4 space-y-2.5 sm:space-y-3 shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h1 className="font-display text-lg sm:text-xl font-bold text-slate-950 tracking-tight">
+          <div className="min-w-0">
+            <h1 className="font-display text-base sm:text-xl font-bold text-slate-950 tracking-tight truncate">
               Live Human Interpreter
             </h1>
-            <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            <p className="hidden sm:block text-xs sm:text-sm text-slate-500 mt-0.5">
               Real-time to-and-fro voice translator — listens in any language, explains fast to you, and speaks your answer back in their language.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar max-w-full">
             <StudyMediaQuickButtons
               compact
               onOpen={(targetMode) => {
@@ -1510,7 +1537,7 @@ export function TranslateView({
             />
 
             {status === "connected" && (
-              <span className="text-xs font-mono tabular-nums font-semibold text-blue-800 bg-blue-50 border border-blue-200 px-2.5 py-2 rounded-lg min-h-[40px] inline-flex items-center">
+              <span className="text-xs font-mono tabular-nums font-semibold text-blue-800 bg-blue-50 border border-blue-200 px-2.5 py-2 rounded-lg min-h-[40px] inline-flex items-center shrink-0">
                 {formatTimer(elapsedSeconds)}
               </span>
             )}
@@ -1527,7 +1554,7 @@ export function TranslateView({
                   unlockBrowserSpeech();
                 }
               }}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border transition-colors min-h-[40px] whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs font-semibold border transition-colors min-h-[40px] whitespace-nowrap shrink-0 ${
                 autoSpeak
                   ? "bg-blue-50 border-blue-200 text-blue-800"
                   : "bg-white border-slate-200 text-slate-600 hover:text-slate-900"
@@ -1538,7 +1565,10 @@ export function TranslateView({
               ) : (
                 <VolumeX className="h-4 w-4" />
               )}
-              <span>{autoSpeak ? "Auto-Speak On" : "Auto-Speak Off"}</span>
+              <span className="hidden sm:inline">
+                {autoSpeak ? "Auto-Speak On" : "Auto-Speak Off"}
+              </span>
+              <span className="sm:hidden">{autoSpeak ? "Speak On" : "Muted"}</span>
             </button>
 
             {entries.length > 0 && (
@@ -1549,7 +1579,7 @@ export function TranslateView({
                   setEntries([]);
                 }}
                 title="Clear transcript"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-slate-200 transition-colors min-h-[40px] whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-slate-200 transition-colors min-h-[40px] whitespace-nowrap shrink-0"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Clear</span>
@@ -1559,19 +1589,19 @@ export function TranslateView({
         </div>
 
         {/* My Language <-> Speaker's Language Picker Row */}
-        <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-end gap-2.5">
-          <div>
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-1.5 sm:gap-2.5">
+          <div className="min-w-0">
             <label
               htmlFor="translate-from-lang"
-              className="block text-xs font-semibold text-slate-600 mb-1"
+              className="block text-[11px] sm:text-xs font-semibold text-slate-600 mb-1 truncate"
             >
-              My Language (Explain To Me In)
+              My Language
             </label>
             <select
               id="translate-from-lang"
               value={myLanguage}
               onChange={(e) => setMyLanguage(e.target.value)}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="w-full min-h-[42px] sm:min-h-[44px] px-2 sm:px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
               {WORLD_TRANSLATION_LANGUAGES.map((lang) => (
                 <option key={lang.id} value={lang.id}>
@@ -1586,7 +1616,7 @@ export function TranslateView({
                 value={customMyLanguage}
                 onChange={(e) => setCustomMyLanguage(e.target.value)}
                 placeholder="Type any language (e.g. Sambalpuri, Bhojpuri, Zulu)"
-                className="mt-1.5 w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                className="mt-1.5 w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             )}
           </div>
@@ -1597,24 +1627,24 @@ export function TranslateView({
               onClick={handleSwapLanguages}
               aria-label="Swap My Language and Speaker Language"
               title="Swap languages"
-              className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 hover:text-blue-700 transition-colors"
+              className="inline-flex items-center justify-center min-h-[42px] sm:min-h-[44px] min-w-[40px] sm:min-w-[44px] px-2 sm:px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 hover:text-blue-700 transition-colors"
             >
               <ArrowLeftRight className="h-4 w-4" />
             </button>
           </div>
 
-          <div>
+          <div className="min-w-0">
             <label
               htmlFor="translate-to-lang"
-              className="block text-xs font-semibold text-slate-600 mb-1"
+              className="block text-[11px] sm:text-xs font-semibold text-slate-600 mb-1 truncate"
             >
-              Speaker&apos;s Language (Answer Them In)
+              Speaker&apos;s Language
             </label>
             <select
               id="translate-to-lang"
               value={otherLanguage}
               onChange={(e) => setOtherLanguage(e.target.value)}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              className="w-full min-h-[42px] sm:min-h-[44px] px-2 sm:px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs sm:text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
             >
               <option value="Auto-Detect">
                 Auto-Detect — Any World Language (Recommended)
@@ -1632,7 +1662,7 @@ export function TranslateView({
                 value={customOtherLanguage}
                 onChange={(e) => setCustomOtherLanguage(e.target.value)}
                 placeholder="Type any language (e.g. Irish, Kazakh, Khmer)"
-                className="mt-1.5 w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                className="mt-1.5 w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
               />
             )}
           </div>
@@ -2170,11 +2200,11 @@ export function TranslateView({
             <button
               type="button"
               onClick={() => handleSelectTurnMode("auto")}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-8 py-3.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm sm:text-base font-semibold transition-colors min-h-[52px] whitespace-nowrap"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 sm:px-8 py-3 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-base font-semibold transition-colors min-h-[48px] sm:min-h-[52px] max-w-full"
             >
-              <Mic className="h-5 w-5" />
-              <span>
-                Start Fast Live Interpreter ({effectiveMyLanguage} ↔{" "}
+              <Mic className="h-5 w-5 shrink-0" />
+              <span className="truncate">
+                Start Live Interpreter ({effectiveMyLanguage} ↔{" "}
                 {activePartnerLabel})
               </span>
             </button>

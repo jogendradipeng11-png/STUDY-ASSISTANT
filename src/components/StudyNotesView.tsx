@@ -500,9 +500,9 @@ export function StudyNotesView({
   };
 
   return (
-    <div className="flex flex-col lg:flex-row min-h-[calc(100vh-4rem)] bg-[#F8FAFC]">
+    <div className="flex flex-col lg:flex-row min-h-[calc(100dvh-7rem)] md:min-h-[calc(100dvh-4rem)] pb-20 md:pb-0 bg-[#F8FAFC]">
       {/* Left Note Directory */}
-      <div className="no-print w-full lg:w-88 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col lg:h-[calc(100vh-4rem)] lg:sticky lg:top-16">
+      <div className="no-print w-full lg:w-88 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col lg:h-[calc(100dvh-4rem)] lg:sticky lg:top-16">
         <div className="p-4 border-b border-slate-200 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h1 className="text-lg font-bold text-slate-900">Study Notes</h1>
@@ -685,7 +685,7 @@ export function StudyNotesView({
         )}
 
         {/* Saved Notes Hairline List */}
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+        <div className="flex-1 max-h-[38dvh] lg:max-h-none overflow-y-auto divide-y divide-slate-100">
           {filteredNotes.length === 0 ? (
             <div className="p-6 text-center space-y-2">
               <p className="text-sm font-medium text-slate-700">

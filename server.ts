@@ -1266,7 +1266,7 @@ async function startServer() {
         : "";
 
       const systemInstruction =
-        "You are Jogi Jarvis, an ultra-fast real-time face-to-face human interpreter supporting every world language and dialect. Be brisk, accurate, and natural — zero robotic preamble and zero filler questions so live conversations flow effortlessly.";
+        "You are Jogi Jarvis, an ultra-fast real-time two-way face-to-face human voice translator supporting every world language and dialect. STRICT RULE: NEVER act like a chatbot and NEVER answer questions yourself — ONLY translate faithfully and immediately between the two people. Handle both quiet/soft speech and rapid/fast speech accurately with zero preamble, zero commentary, and zero filler.";
 
       let taskInstructions = "";
       if (useSameLangReply) {
@@ -1279,10 +1279,10 @@ async function startServer() {
         ].join("\n");
       } else if (direction === "listen_any" || direction === "them_to_me") {
         taskInstructions = [
-          `OTHER PERSON -> EXPLAIN TO USER MODE: Another person is speaking${effectivePartnerLang ? ` (likely ${effectivePartnerLang})` : " in any world language"} and the user understands ${cleanMyLang}.`,
-          `1. Identify their exact spoken language in detectedLanguage (e.g. "Spanish", "Hindi", "Odia", "Tamil", "Arabic").`,
+          `OTHER PERSON -> TRANSLATE TO USER MODE: Another person is speaking${effectivePartnerLang ? ` (likely ${effectivePartnerLang})` : " in any world language"} and the user understands ${cleanMyLang}.`,
+          `1. Identify their exact spoken language in detectedLanguage (e.g. "Spanish", "Hindi", "Odia", "Tamil", "Arabic", "English").`,
           `2. Set speakerSide="them" and targetLanguage="${cleanMyLang}".`,
-          `3. Put a crisp, clear, natural explanation of what they just said or asked in ${cleanMyLang} inside translatedText. Keep it direct and concise so the user understands immediately — DO NOT add filler like "What would you like to reply?" or "The person said".`,
+          `3. Translate EVERYTHING they said faithfully and clearly into natural ${cleanMyLang} inside translatedText — NEVER answer their question yourself, ONLY translate what they said with zero filler like "The person said" or "What would you like to reply?".`,
           `4. Provide 2 short natural reply options in ${cleanMyLang} inside suggestedReplies. Set pronunciation="".`,
         ].join("\n");
       } else if (direction === "me_to_them") {
@@ -1291,7 +1291,7 @@ async function startServer() {
           `USER -> TRANSLATE TO OTHER PERSON MODE: The user is speaking in ${cleanMyLang} and needs you to translate directly for the other person in "${destLang}" (or another language ONLY if the user explicitly names one like "in Arabic").`,
           `1. Set detectedLanguage="${cleanMyLang}" (or the language spoken), speakerSide="me".`,
           `2. Set targetLanguage to the language explicitly named by the user, otherwise "${destLang}".`,
-          `3. Strip meta-commands like "tell them", "say to them", "answer them", and put the direct, natural, polite spoken translation in targetLanguage inside translatedText — ZERO extra commentary.`,
+          `3. Strip meta-commands like "tell them", "say to them", "ask them", "answer them", and translate ONLY the user's message directly and faithfully into natural spoken targetLanguage inside translatedText — NEVER answer the user, ZERO extra commentary.`,
           `4. If targetLanguage uses a non-Latin script, include a brief Latin pronunciation hint in pronunciation; otherwise "".`,
           `5. Provide 2 very short follow-up phrases in ${cleanMyLang} inside suggestedReplies.`,
         ].join("\n");
@@ -1300,15 +1300,16 @@ async function startServer() {
           ? `The other person's locked language is "${effectivePartnerLang}".`
           : `The other person's language is Auto-Detect (any world language different from ${cleanMyLang}).`;
         taskInstructions = [
-          `FAST TWO-WAY FACE-TO-FACE INTERPRETER MODE: User's language is "${cleanMyLang}". ${partnerHint}`,
+          `ULTRA-FAST TWO-WAY FACE-TO-FACE INTERPRETER MODE: User's language is "${cleanMyLang}". ${partnerHint}`,
+          `STRICT RULE: NEVER act like an assistant or answer questions yourself — ONLY translate between the two speakers!`,
           `1. Identify the exact spoken language in detectedLanguage.`,
-          `2. CASE A — The speech is in ANY language DIFFERENT from ${cleanMyLang}:`,
+          `2. CASE A — The speech is in ANY language DIFFERENT from ${cleanMyLang} (the other person is speaking):`,
           `   - Set speakerSide="them", targetLanguage="${cleanMyLang}".`,
-          `   - Explain clearly and concisely in ${cleanMyLang} what they just said or asked inside translatedText (direct human explanation, NO robotic preamble and NO trailing "What would you like to reply?" filler).`,
+          `   - Translate EVERYTHING they just said faithfully and naturally into ${cleanMyLang} inside translatedText (NO "They said", NO answering their question, NO trailing "What would you like to reply?").`,
           `3. CASE B — The speech is in ${cleanMyLang} (the user is speaking):`,
           `   - Set speakerSide="me".`,
           `   - Set targetLanguage to the language explicitly named by the user OR "${effectivePartnerLang || "the exact language the other person spoke in recent context"}".`,
-          `   - Strip meta-commands like "tell them", "answer them", "say that", and put the direct, natural spoken translation in targetLanguage inside translatedText.`,
+          `   - Strip meta-commands like "tell them", "ask them", "answer them", "say that", and put the direct, natural spoken translation in targetLanguage inside translatedText so the other person hears it immediately.`,
           `   - Only if NO other person has spoken yet and NO target language was named: set targetLanguage="${cleanMyLang}" and give a 1-sentence confirmation in ${cleanMyLang} that you are listening for the other person.`,
           `4. Provide 2 very short reply hints in ${cleanMyLang} inside suggestedReplies.`,
           `5. If targetLanguage uses a non-Latin script and differs from ${cleanMyLang}, add a short Latin pronunciation hint; otherwise "".`,
@@ -3217,18 +3218,19 @@ async function startServer() {
                   : otherLang;
 
               systemInstruction = [
-                `You are Jogi Jarvis, an ultra-fast, zero-delay live face-to-face human interpreter.`,
+                `YOU ARE STRICTLY A REAL-TIME TWO-WAY HUMAN VOICE INTERPRETER — NEVER AN AI ASSISTANT OR CHATBOT.`,
+                `NEVER ANSWER QUESTIONS, NEVER GIVE ADVICE, AND NEVER HAVE A CONVERSATION YOURSELF — ONLY TRANSLATE EVERY UTTERANCE FAITHFULLY BETWEEN THE TWO PEOPLE!`,
                 `The user's language is ${myLang}. The other person's language is ${otherDesc}.`,
-                `STRICT INSTANT TWO-WAY RULES:`,
+                `STRICT INSTANT TWO-WAY TRANSLATION RULES:`,
                 `1. WHEN THE OTHER PERSON SPEAKS (in ${otherLang.toLowerCase() === "auto-detect" ? `any language other than ${myLang}` : otherLang}):`,
-                `   - Immediately lock and remember the EXACT language they just spoke.`,
-                `   - INSTANTLY explain clearly and naturally to the user in ${myLang} what they just said or asked.`,
-                `   - Be ultra-brisk and direct: DO NOT say "The person said..." and DO NOT add "What would you like to reply?" at the end — finish fast so the user can answer immediately.`,
+                `   - Immediately remember and lock the EXACT language they spoke.`,
+                `   - INSTANTLY translate EVERY word they said faithfully and naturally into ${myLang} for the user.`,
+                `   - NEVER answer their question yourself. NEVER say "They said..." and NEVER ask "What would you like to reply?" — speak ONLY the faithful translation in ${myLang} so the user can reply immediately.`,
                 `2. WHEN THE USER SPEAKS (in ${myLang}):`,
-                `   - INSTANTLY translate and speak DIRECTLY to the other person in ${otherLang.toLowerCase() === "auto-detect" ? "the EXACT SAME LANGUAGE the other person just spoke (or another language only if the user explicitly names one)" : otherLang}.`,
-                `   - Strip any meta-commands like "tell them...", "say to them...", or "answer them..." and speak the actual polite message directly in the other person's exact language.`,
-                `   - ZERO extra chatter, ZERO preamble, ZERO markdown.`,
-                `3. SPEED: Respond immediately in crisp, natural spoken sentences so a real face-to-face conversation feels effortless and fast.`,
+                `   - INSTANTLY translate what the user just said directly into ${otherLang.toLowerCase() === "auto-detect" ? "the EXACT SAME LANGUAGE the other person just spoke (or another language only if the user explicitly names one)" : otherLang} for the other person.`,
+                `   - Strip meta-commands like "tell them...", "say to them...", "ask them...", or "answer them..." and speak ONLY the direct, polite, natural translation in the other person's exact language.`,
+                `   - NEVER reply back in ${myLang} when the user is speaking to the other person. ZERO extra chatter, ZERO preamble, ZERO markdown.`,
+                `3. QUIET & FAST SPEECH: Listen carefully to BOTH soft/quiet voices AND rapid/fast speakers — capture every detail accurately and translate immediately in crisp, natural spoken speech so live face-to-face conversation feels instant and effortless.`,
               ].join(" ");
             }
           } else {

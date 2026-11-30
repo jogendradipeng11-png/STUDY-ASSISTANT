@@ -15,6 +15,8 @@ export interface AlwaysOnMicOptions {
   preRollMs?: number;
   /** Base RMS threshold for speech onset (default: 0.017) */
   baseThreshold?: number;
+  /** Enable extra sensitivity + automatic gain normalization for quiet/soft voices ("slow sound") */
+  softVoiceBoost?: boolean;
   /** Optional already-open MediaStream to adopt seamlessly without toggling hardware mic */
   existingStream?: MediaStream | null;
   /** Called smoothly with normalized 0..1 audio level for waveform visualization */
@@ -74,11 +76,26 @@ function downsampleFloat32ToInt16(
 
 function encodePcm16ChunksToWavBase64(
   chunks: Int16Array[],
-  sampleRate: number
+  sampleRate: number,
+  normalizeQuietVoice = false
 ): string {
   let totalSamples = 0;
+  let maxAbs = 0;
   for (let i = 0; i < chunks.length; i += 1) {
-    totalSamples += chunks[i].length;
+    const ch = chunks[i];
+    totalSamples += ch.length;
+    if (normalizeQuietVoice) {
+      for (let j = 0; j < ch.length; j += 1) {
+        const a = Math.abs(ch[j]);
+        if (a > maxAbs) maxAbs = a;
+      }
+    }
+  }
+
+  // Gently boost quiet/soft voices up to 4.2x without clipping loud/fast speech
+  let gain = 1;
+  if (normalizeQuietVoice && maxAbs > 120 && maxAbs < 20000) {
+    gain = Math.min(4.2, 23000 / maxAbs);
   }
 
   const dataByteLength = totalSamples * 2;
@@ -109,7 +126,9 @@ function encodePcm16ChunksToWavBase64(
   for (let c = 0; c < chunks.length; c += 1) {
     const chunk = chunks[c];
     for (let i = 0; i < chunk.length; i += 1) {
-      view.setInt16(byteOffset, chunk[i], true);
+      const scaled = gain === 1 ? chunk[i] : Math.round(chunk[i] * gain);
+      const clamped = Math.max(-32768, Math.min(32767, scaled));
+      view.setInt16(byteOffset, clamped, true);
       byteOffset += 2;
     }
   }
@@ -164,7 +183,12 @@ export class AlwaysOnSilentMic {
   private options: Required<
     Pick<
       AlwaysOnMicOptions,
-      "silenceMs" | "maxUtteranceMs" | "minSpeechMs" | "preRollMs" | "baseThreshold"
+      | "silenceMs"
+      | "maxUtteranceMs"
+      | "minSpeechMs"
+      | "preRollMs"
+      | "baseThreshold"
+      | "softVoiceBoost"
     >
   > &
     Pick<
@@ -179,6 +203,7 @@ export class AlwaysOnSilentMic {
       minSpeechMs: options.minSpeechMs ?? 240,
       preRollMs: options.preRollMs ?? 550,
       baseThreshold: options.baseThreshold ?? 0.017,
+      softVoiceBoost: options.softVoiceBoost ?? false,
       onLevel: options.onLevel,
       onSpeechStart: options.onSpeechStart,
       onBargeIn: options.onBargeIn,
@@ -392,17 +417,23 @@ export class AlwaysOnSilentMic {
     // Adaptive ambient noise floor when not currently speaking and not in barge-in playback
     if (!this.inSpeech && !this.bargeInMode) {
       const clampedRms = Math.min(0.03, rms);
+      const minFloor = this.options.softVoiceBoost ? 0.002 : 0.004;
       this.noiseFloor = Math.max(
-        0.004,
+        minFloor,
         Math.min(0.026, this.noiseFloor * 0.96 + clampedRms * 0.04)
       );
     }
 
+    const onsetMultiplier = this.options.softVoiceBoost ? 1.95 : 2.35;
+    const sustainMultiplier = this.options.softVoiceBoost ? 1.45 : 1.75;
     const onsetThreshold = this.bargeInMode
-      ? Math.max(this.options.baseThreshold * 2.1, this.noiseFloor * 3.4, 0.034)
-      : Math.max(this.options.baseThreshold, this.noiseFloor * 2.35);
+      ? Math.max(this.options.baseThreshold * 2.1, this.noiseFloor * 3.4, 0.032)
+      : Math.max(this.options.baseThreshold, this.noiseFloor * onsetMultiplier);
     const requiredFrames = this.bargeInMode ? 3 : 2;
-    const sustainThreshold = Math.max(this.options.baseThreshold * 0.72, this.noiseFloor * 1.75);
+    const sustainThreshold = Math.max(
+      this.options.baseThreshold * 0.65,
+      this.noiseFloor * sustainMultiplier
+    );
 
     if (!this.inSpeech) {
       // Keep rolling pre-roll buffer so the very first interrupting word is never cut off
@@ -478,7 +509,11 @@ export class AlwaysOnSilentMic {
       return;
     }
 
-    const audioBase64 = encodePcm16ChunksToWavBase64(chunks, TARGET_SAMPLE_RATE);
+    const audioBase64 = encodePcm16ChunksToWavBase64(
+      chunks,
+      TARGET_SAMPLE_RATE,
+      this.options.softVoiceBoost
+    );
     const durationMs = Math.round((totalSamples / TARGET_SAMPLE_RATE) * 1000);
     this.options.onUtterance({
       audioBase64,

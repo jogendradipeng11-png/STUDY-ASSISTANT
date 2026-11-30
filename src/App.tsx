@@ -55,6 +55,7 @@ import {
   STUDY_POINTS,
 } from "./utils/studyPoints";
 import { TopBar } from "./components/TopBar";
+import { MobileBottomNav } from "./components/MobileBottomNav";
 import {
   ProfileSidebar,
   type RecentPointsAward,
@@ -69,6 +70,7 @@ import { AlarmTray } from "./components/AlarmTray";
 import { ReadAloudView } from "./components/ReadAloudView";
 import { TranslateView } from "./components/TranslateView";
 import { CloudSyncButton } from "./components/CloudSyncButton";
+import { PWAInstallBanner } from "./components/PWAInstallButton";
 import type { AppCommand } from "./utils/mobileActions";
 
 const ALARMS_STORAGE_KEY = "jogi_jarvis_alarms_v1";
@@ -1052,25 +1054,27 @@ function AppContent() {
     );
   }
 
+  const cloudSyncNode = (
+    <CloudSyncButton
+      user={cloudUser}
+      authReady={authReady}
+      syncStatus={syncStatus}
+      syncError={syncError}
+      onSignIn={handleSignInCloud}
+      onSignOut={handleSignOutCloud}
+      onBackupNow={handleBackupNow}
+    />
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
+    <div className="min-h-dvh flex flex-col bg-[#F8FAFC] text-[#0F172A] overflow-x-clip">
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onStartQuickVoice={handleStartQuickVoice}
         onOpenWatchMode={() => setWatchMode(true)}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
-        cloudSyncControl={
-          <CloudSyncButton
-            user={cloudUser}
-            authReady={authReady}
-            syncStatus={syncStatus}
-            syncError={syncError}
-            onSignIn={handleSignInCloud}
-            onSignOut={handleSignOutCloud}
-            onBackupNow={handleBackupNow}
-          />
-        }
+        cloudSyncControl={cloudSyncNode}
       />
 
       {globalError && (
@@ -1166,6 +1170,8 @@ function AppContent() {
           recentPointsAward={recentPointsAward}
           activeTab={activeTab}
           onSelectTab={setActiveTab}
+          onOpenWatchMode={() => setWatchMode(true)}
+          cloudSyncControl={cloudSyncNode}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
         />
@@ -1270,6 +1276,7 @@ function AppContent() {
           )}
         </main>
       </div>
+      <MobileBottomNav activeTab={activeTab} onSelectTab={setActiveTab} />
       <AlarmTray
         alarms={alarms}
         onDismissAlarm={handleDismissAlarm}
@@ -1277,6 +1284,7 @@ function AppContent() {
         onMarkRinging={handleMarkAlarmRinging}
       />
       <OfflineIndicator />
+      <PWAInstallBanner />
     </div>
   );
 }

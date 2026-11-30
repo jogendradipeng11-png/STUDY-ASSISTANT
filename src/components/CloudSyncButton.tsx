@@ -75,7 +75,7 @@ export function CloudSyncButton({
         ) : (
           <Cloud className="h-4 w-4 text-blue-700 shrink-0" />
         )}
-        <span className="hidden sm:inline">
+        <span className="inline md:hidden xl:inline">
           {signingIn ? "Signing in..." : "Cloud Sync"}
         </span>
       </button>
@@ -105,12 +105,12 @@ export function CloudSyncButton({
             className="h-5 w-5 rounded-full object-cover border border-emerald-300"
           />
         ) : (
-          <span className="hidden sm:inline">Synced</span>
+          <span className="inline md:hidden xl:inline">Synced</span>
         )}
       </button>
 
       {menuOpen && (
-        <div className="absolute right-0 mt-2 w-64 rounded-xl bg-white border border-slate-200 shadow-lg p-3 z-50 space-y-2.5">
+        <div className="absolute left-0 md:left-auto md:right-0 mt-2 w-64 max-w-[calc(100vw-2rem)] rounded-xl bg-white border border-slate-200 shadow-lg p-3 z-50 space-y-2.5">
           <div className="pb-2 border-b border-slate-100">
             <p className="text-xs font-semibold text-slate-900 truncate">
               {user.displayName || "Google Account"}

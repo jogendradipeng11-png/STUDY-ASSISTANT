@@ -1701,8 +1701,8 @@ export function LiveVoiceView({
             : "Ready for hands-free voice conversation";
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-[#F8FAFC] p-5 sm:p-8 print:bg-white print:p-0">
-      <div className="max-w-6xl mx-auto space-y-6 no-print">
+    <div className="min-h-[calc(100dvh-7rem)] md:min-h-[calc(100dvh-4rem)] bg-[#F8FAFC] px-3.5 sm:px-8 pt-4 sm:pt-8 pb-20 md:pb-8 print:bg-white print:p-0">
+      <div className="max-w-6xl mx-auto space-y-5 sm:space-y-6 no-print">
         {/* Header */}
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">

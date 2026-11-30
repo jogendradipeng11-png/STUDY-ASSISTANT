@@ -7,7 +7,12 @@ interface BeforeInstallPromptEvent extends Event {
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] =
-    useState<BeforeInstallPromptEvent | null>(null);
+    useState<BeforeInstallPromptEvent | null>(() => {
+      if (typeof window !== "undefined" && window.__jogiDeferredInstallPrompt) {
+        return window.__jogiDeferredInstallPrompt as BeforeInstallPromptEvent;
+      }
+      return null;
+    });
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
   const [isInIframe, setIsInIframe] = useState(false);
@@ -29,12 +34,20 @@ export function usePWAInstall() {
     const userAgent = window.navigator.userAgent.toLowerCase();
     setIsIOS(/iphone|ipad|ipod/.test(userAgent));
 
+    if (window.__jogiDeferredInstallPrompt) {
+      setDeferredPrompt(
+        window.__jogiDeferredInstallPrompt as BeforeInstallPromptEvent
+      );
+    }
+
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
+      window.__jogiDeferredInstallPrompt = e;
       setDeferredPrompt(e as BeforeInstallPromptEvent);
     };
 
     const handleAppInstalled = () => {
+      window.__jogiDeferredInstallPrompt = null;
       setIsInstalled(true);
       setDeferredPrompt(null);
     };
@@ -42,6 +55,7 @@ export function usePWAInstall() {
     const mediaQuery = window.matchMedia("(display-mode: standalone)");
     const handleDisplayModeChange = (e: MediaQueryListEvent) => {
       if (e.matches) {
+        window.__jogiDeferredInstallPrompt = null;
         setIsInstalled(true);
         setDeferredPrompt(null);
       }
@@ -62,10 +76,16 @@ export function usePWAInstall() {
   }, []);
 
   const install = useCallback(async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
+    const promptEvent =
+      deferredPrompt ||
+      (typeof window !== "undefined"
+        ? (window.__jogiDeferredInstallPrompt as BeforeInstallPromptEvent | null)
+        : null);
+    if (!promptEvent) return false;
+    await promptEvent.prompt();
+    const { outcome } = await promptEvent.userChoice;
     if (outcome === "accepted") {
+      window.__jogiDeferredInstallPrompt = null;
       setIsInstalled(true);
       setDeferredPrompt(null);
       return true;

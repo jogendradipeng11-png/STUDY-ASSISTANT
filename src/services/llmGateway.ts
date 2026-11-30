@@ -102,22 +102,39 @@ const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 const NVIDIA_FAST_FALLBACKS = [
   "nvidia/nemotron-3.5-lightning-30b-a3b",
-  "meta/llama-3.3-70b-instruct",
+  "minimaxai/minimax-m3.1-flash",
+  "z-ai/glm-5.3-flash",
+  "google/gemma-3-12b-it",
+  "google/gemma-3-4b-it",
+  "nvidia/nemotron-3.5-bolt-e4b",
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "moonshotai/kimi-k3.1-pro",
+  "mistralai/mistral-large-4-1t-a52b",
+  "stepfun-ai/step-5-preview",
+  "poolside/laguna-xs-2.1",
+  "nvidia/nemotron-3-ultra-550b-a55b",
+  "bigcode/starcoder2-15b",
+  "meta/llama-3.3-70b-instruct",
   "qwen/qwen2.5-72b-instruct",
   "meta/llama-3.1-70b-instruct",
   "meta/llama-3.1-8b-instruct",
   "google/gemma-3-27b-it",
-  "google/gemma-3-12b-it",
   "mistralai/mistral-large-2-instruct",
   "nvidia/llama-3.3-nemotron-super-49b-v1",
   "mistralai/mixtral-8x22b-instruct-v0.1",
-  "nvidia/nemotron-3.5-bolt-e4b",
 ];
 
 const NVIDIA_MATH_FALLBACKS = [
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  "nvidia/nemotron-3-ultra-550b-a55b",
+  "moonshotai/kimi-k3.1-pro",
+  "mistralai/mistral-large-4-1t-a52b",
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
   "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "stepfun-ai/step-5-preview",
+  "minimaxai/minimax-m3.1-flash",
+  "z-ai/glm-5.3-flash",
   "meta/llama-3.3-70b-instruct",
   "qwen/qwen2.5-72b-instruct",
   "nvidia/llama-3.3-nemotron-super-49b-v1",
@@ -125,8 +142,11 @@ const NVIDIA_MATH_FALLBACKS = [
   "qwen/qwen2.5-coder-32b-instruct",
   "mistralai/mistral-large-2-instruct",
   "google/gemma-3-12b-it",
+  "google/gemma-3-4b-it",
   "meta/llama-3.1-70b-instruct",
   "deepseek-ai/deepseek-r1-distill-llama-8b",
+  "poolside/laguna-xs-2.1",
+  "bigcode/starcoder2-15b",
   "nvidia/nemotron-3.5-bolt-e4b",
 ];
 
@@ -135,35 +155,57 @@ const GROQ_MODELS = [
   "llama-3.3-70b-versatile",
   "meta-llama/llama-4-scout-17b-16e-instruct",
   "qwen/qwen3-32b",
+  "gemma2-9b-it",
+  "mixtral-8x7b-32768",
 ];
 
 const OPENROUTER_MODELS = [
   "openrouter/free",
   "meta-llama/llama-3.3-70b-instruct:free",
   "google/gemma-3-27b-it:free",
+  "google/gemma-3-12b-it:free",
   "mistralai/mistral-small-3.1-24b-instruct:free",
   "qwen/qwen3-next-80b-a3b-instruct:free",
+  "deepseek/deepseek-r1:free",
+  "qwen/qwen-2.5-72b-instruct:free",
+  "meta-llama/llama-3.1-8b-instruct:free",
+  "nvidia/llama-3.1-nemotron-70b-instruct:free",
 ];
 
-const CEREBRAS_MODELS = ["llama-3.3-70b", "llama3.1-8b"];
+const CEREBRAS_MODELS = ["llama-3.3-70b", "llama3.1-8b", "qwen-3-32b"];
 
 const MISTRAL_MODELS = [
   "mistral-small-latest",
   "open-mistral-nemo",
   "mistral-medium-latest",
+  "codestral-latest",
 ];
 
 const OPENAI_MODELS = ["gpt-4o-mini", "gpt-4.1-mini"];
 
 const FREE_CLOUD_API_URL = "https://text.pollinations.ai/openai";
-const FREE_CLOUD_MODELS = ["openai", "mistral", "llama", "deepseek"];
+const FREE_CLOUD_MODELS = [
+  "openai-fast",
+  "openai",
+  "gpt-oss",
+  "gpt-oss-20b",
+  "ovh-reasoning",
+  "mistral",
+  "llama",
+  "deepseek",
+  "qwen-coder",
+  "gemini",
+  "claude-hybridspace",
+];
 
 const LOCAL_LLM_DEFAULT_MODELS = [
   "llama3.2",
+  "llama3.3",
   "qwen2.5",
   "mistral",
   "gemma3",
   "phi4-mini",
+  "deepseek-r1",
 ];
 
 export function stripThinkingTags(text: string): string {
@@ -1429,7 +1471,12 @@ export class LlmGateway {
         ).length
       : 0;
     const nvidiaCount = hasNvidiaKey()
-      ? getNvidiaCandidateModels("fast").length
+      ? Array.from(
+          new Set([
+            ...getNvidiaCandidateModels("fast"),
+            ...getNvidiaCandidateModels("detailed"),
+          ])
+        ).length
       : 0;
     const mistralCount = hasMistralKey()
       ? Array.from(

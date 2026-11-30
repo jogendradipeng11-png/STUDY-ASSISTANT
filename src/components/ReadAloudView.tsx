@@ -705,8 +705,8 @@ export function ReadAloudView({
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-[#F8FAFC] px-4 sm:px-8 py-6">
-      <div className="max-w-4xl mx-auto space-y-5">
+    <div className="min-h-[calc(100dvh-7rem)] md:min-h-[calc(100dvh-4rem)] bg-[#F8FAFC] px-3.5 sm:px-8 pt-4 sm:pt-6 pb-20 md:pb-8">
+      <div className="max-w-4xl mx-auto space-y-4 sm:space-y-5">
         {/* Header Bar */}
         <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">

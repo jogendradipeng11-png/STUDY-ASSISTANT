@@ -2036,18 +2036,18 @@ export function AssistantView({
   const starters = STARTER_PROMPTS[profile.role];
 
   return (
-    <div className="flex flex-col h-[calc(100vh-4rem)] bg-[#F8FAFC]">
+    <div className="flex flex-col h-[calc(100dvh-7rem)] md:h-[calc(100dvh-4rem)] bg-[#F8FAFC]">
       {/* Workspace context bar */}
-      <div className="bg-white border-b border-slate-200 px-5 sm:px-8 py-3.5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="bg-white border-b border-slate-200 px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3.5 flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-2.5 sm:gap-3.5 shrink-0">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <ProfileAvatar profile={profile} size="sm" />
           <div className="min-w-0">
-            <h1 className="text-base font-semibold text-slate-900 truncate">
+            <h1 className="text-sm sm:text-base font-semibold text-slate-900 truncate">
               {profile.role === "parent"
                 ? `${profile.name}'s Assistant Desk`
                 : `${profile.name}'s AI Teacher`}
             </h1>
-            <p className="text-xs text-slate-500 truncate">
+            <p className="text-[11px] sm:text-xs text-slate-500 truncate">
               {profile.role === "parent"
                 ? `Voice: ${profile.voiceName} · Ask anything or plan for the family`
                 : `${profile.grade || "Student"} · ${subject} · Voice: ${profile.voiceName}`}
@@ -2055,7 +2055,7 @@ export function AssistantView({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar pb-0.5 md:pb-0 md:flex-wrap md:overflow-visible">
           <LanguagePicker
             compact
             value={activeLanguage}
@@ -3301,7 +3301,7 @@ export function AssistantView({
               type="button"
               disabled={isSending || (!input.trim() && !attachedImage)}
               onClick={() => void handleSend()}
-              className={`inline-flex items-center gap-1.5 h-10 px-4 rounded-lg disabled:opacity-40 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center justify-center gap-1.5 h-10 min-w-[44px] px-3.5 sm:px-4 rounded-lg disabled:opacity-40 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 composerMode === "picture"
                   ? "bg-emerald-700 hover:bg-emerald-800"
                   : composerMode === "video"

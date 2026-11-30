@@ -221,8 +221,8 @@ export function FamilyView({
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-[#F8FAFC] p-5 sm:p-8">
-      <div className="max-w-5xl mx-auto space-y-8">
+    <div className="min-h-[calc(100dvh-7rem)] md:min-h-[calc(100dvh-4rem)] bg-[#F8FAFC] px-3.5 sm:px-8 pt-4 sm:pt-8 pb-20 md:pb-8">
+      <div className="max-w-5xl mx-auto space-y-6 sm:space-y-8">
         {/* Sunlit Study Desk Editorial Banner */}
         <section className="relative overflow-hidden rounded-2xl border border-slate-200 bg-slate-900 min-h-[210px] flex items-end">
           {!heroImgFailed ? (

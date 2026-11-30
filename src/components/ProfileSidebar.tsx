@@ -1,4 +1,5 @@
-import { BookOpen, CheckCircle2, Flame, Plus, Trophy, X } from "lucide-react";
+import type { ReactNode } from "react";
+import { BookOpen, CheckCircle2, Flame, Plus, Trophy, Watch, X } from "lucide-react";
 import type { AppTab, FamilyProfile } from "../types";
 import { SUBJECT_LIST } from "../data/defaults";
 import {
@@ -7,6 +8,7 @@ import {
   getStudyRankInfo,
 } from "../utils/studyPoints";
 import { ProfileAvatar } from "./ProfileAvatar";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 export interface RecentPointsAward {
   profileId: string;
@@ -29,18 +31,11 @@ interface ProfileSidebarProps {
   recentPointsAward?: RecentPointsAward | null;
   activeTab: AppTab;
   onSelectTab: (tab: AppTab) => void;
+  onOpenWatchMode?: () => void;
+  cloudSyncControl?: ReactNode;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
-
-const MOBILE_NAV: Array<{ id: AppTab; label: string }> = [
-  { id: "assistant", label: "Assistant" },
-  { id: "live", label: "Live Voice" },
-  { id: "translate", label: "Translate" },
-  { id: "read", label: "Read Aloud" },
-  { id: "notes", label: "Study Notes" },
-  { id: "family", label: "Family" },
-];
 
 export function ProfileSidebar({
   profiles,
@@ -54,8 +49,9 @@ export function ProfileSidebar({
   completedNotesCountByProfile,
   totalNotesCount,
   recentPointsAward,
-  activeTab,
   onSelectTab,
+  onOpenWatchMode,
+  cloudSyncControl,
   mobileOpen,
   onCloseMobile,
 }: ProfileSidebarProps) {
@@ -83,40 +79,45 @@ export function ProfileSidebar({
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-white border-r border-slate-200">
-      {/* Mobile-only header & view switcher */}
-      <div className="lg:hidden flex items-center justify-between px-5 py-4 border-b border-slate-200">
-        <span className="font-display text-lg font-bold text-slate-900">
-          Jogi Jarvis
-        </span>
+      {/* Mobile & tablet drawer header + quick tools */}
+      <div className="lg:hidden flex items-center justify-between px-4 py-3.5 border-b border-slate-200">
+        <div>
+          <span className="font-display text-lg font-bold text-slate-900">
+            Jogi Jarvis
+          </span>
+          <p className="text-[11px] text-slate-500">
+            Family Profiles &amp; Quick Tools
+          </p>
+        </div>
         <button
           type="button"
           onClick={onCloseMobile}
           aria-label="Close menu"
-          className="h-10 w-10 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+          className="h-11 w-11 inline-flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100"
         >
           <X className="h-5 w-5" />
         </button>
       </div>
 
-      <div className="md:hidden px-4 py-3 border-b border-slate-200 grid grid-cols-2 gap-1.5">
-        {MOBILE_NAV.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => {
-              onSelectTab(item.id);
-              onCloseMobile();
-            }}
-            className={`px-3 py-2 text-xs font-semibold rounded-md text-left transition-colors whitespace-nowrap ${
-              activeTab === item.id
-                ? "bg-blue-700 text-white"
-                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-            }`}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
+      {/* Mobile-only Cloud Sync & Watch Mode quick strip (keeps mobile TopBar uncluttered) */}
+      {(cloudSyncControl || onOpenWatchMode) && (
+        <div className="md:hidden px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center gap-2">
+          {cloudSyncControl}
+          {onOpenWatchMode && (
+            <button
+              type="button"
+              onClick={() => {
+                onCloseMobile();
+                onOpenWatchMode();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap min-h-[40px]"
+            >
+              <Watch className="h-4 w-4 text-blue-700 shrink-0" />
+              <span>Watch Mode</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Family Profiles Section */}
       <div className="p-4 flex-1 overflow-y-auto space-y-5">
@@ -380,15 +381,16 @@ export function ProfileSidebar({
         )}
       </div>
 
-      {/* Quiet bottom notebook summary */}
-      <div className="p-4 border-t border-slate-200 bg-slate-50/70">
+      {/* Install App & bottom notebook summary */}
+      <div className="p-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-slate-200 bg-slate-50/70 space-y-2.5">
+        <PWAInstallButton variant="full" />
         <button
           type="button"
           onClick={() => {
             onSelectTab("notes");
             onCloseMobile();
           }}
-          className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left hover:bg-white border border-transparent hover:border-slate-200 transition-colors"
+          className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left hover:bg-white border border-transparent hover:border-slate-200 transition-colors min-h-[44px]"
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <BookOpen className="h-4 w-4 text-slate-600 shrink-0" />
@@ -407,19 +409,19 @@ export function ProfileSidebar({
   return (
     <>
       {/* Desktop rail */}
-      <aside className="no-print hidden lg:block w-68 shrink-0 h-[calc(100vh-4rem)] sticky top-16">
+      <aside className="no-print hidden lg:block w-72 shrink-0 h-[calc(100dvh-4rem)] sticky top-16">
         {sidebarContent}
       </aside>
 
-      {/* Mobile slide-over drawer */}
+      {/* Mobile & Tablet slide-over drawer */}
       {mobileOpen && (
-        <div className="no-print fixed inset-0 z-40 lg:hidden flex">
+        <div className="no-print fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-950/40"
+            className="fixed inset-0 bg-slate-950/45 backdrop-blur-[1px]"
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <aside className="relative w-72 max-w-[85vw] h-full z-50">
+          <aside className="relative w-80 max-w-[86vw] h-full z-50 shadow-2xl">
             {sidebarContent}
           </aside>
         </div>

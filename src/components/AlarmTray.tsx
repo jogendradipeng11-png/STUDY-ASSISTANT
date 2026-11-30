@@ -72,7 +72,7 @@ export function AlarmTray({
   if (alarms.length === 0) return null;
 
   return (
-    <div className="no-print fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-xs w-[calc(100vw-2rem)]">
+    <div className="no-print fixed bottom-[4.5rem] md:bottom-4 right-3 sm:right-4 z-50 flex flex-col gap-2 max-w-xs w-[calc(100vw-1.5rem)] sm:w-[calc(100vw-2rem)]">
       {alarms.map((alarm) => {
         const isRinging = alarm.ringing || now >= alarm.triggerAt;
         const remaining = alarm.triggerAt - now;
