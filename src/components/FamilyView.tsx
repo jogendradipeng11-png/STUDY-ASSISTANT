@@ -19,6 +19,7 @@ import {
 import { resizeImageToAvatarDataUrl } from "../utils/image";
 import { LanguagePicker } from "./LanguagePicker";
 import { ProfileAvatar } from "./ProfileAvatar";
+import { VoiceLatencyDiagnostics } from "./VoiceLatencyDiagnostics";
 
 interface FamilyViewProps {
   profiles: FamilyProfile[];
@@ -741,6 +742,12 @@ export function FamilyView({
             );
           })}
         </section>
+
+        <VoiceLatencyDiagnostics
+          profile={
+            profiles.find((p) => p.id === activeProfileId) || profiles[0]
+          }
+        />
       </div>
     </div>
   );

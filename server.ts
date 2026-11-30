@@ -38,6 +38,7 @@ interface ProfilePayload {
   grade?: string;
   learningGoal?: string;
   voiceName?: string;
+  voicePersonality?: "concise-jarvis" | "detailed-teacher" | "playful-tutor";
   preferredLanguage?: string;
 }
 
@@ -137,15 +138,28 @@ function buildLanguageGuidance(preferredLanguage?: string): string {
   );
 }
 
+function buildPersonalityGuidance(
+  personality?: "concise-jarvis" | "detailed-teacher" | "playful-tutor"
+): string {
+  if (personality === "detailed-teacher") {
+    return "PERSONALITY — DETAILED TEACHER: Explain concepts thoroughly and patiently like a master classroom teacher. Break ideas into clear step-by-step explanations with concrete worked examples and a helpful wrap-up takeaway.";
+  }
+  if (personality === "playful-tutor") {
+    return "PERSONALITY — PLAYFUL TUTOR: Be upbeat, lively, warm, and encouraging! Use fun everyday analogies, relatable comparisons, positive encouragement, and occasional playful mini check-in questions so learning feels effortless and joyful.";
+  }
+  return "PERSONALITY — CONCISE JARVIS: Sound like a real, calm, witty, caring human Jarvis companion talking face-to-face. Be sharp, direct, natural, and conversational — give clear answers quickly without long fluff or robotic filler.";
+}
+
 function buildSystemInstruction(
   profile: ProfilePayload | undefined,
   subject: string | undefined,
   mode: "chat" | "live",
   languageOverride?: string
 ): string {
+  const personalityGuidance = buildPersonalityGuidance(profile?.voicePersonality);
   const voiceGuidance =
     mode === "live"
-      ? "You are speaking in a real-time voice conversation. Keep your answers warm, natural, conversational, and easy to follow aloud (typically 2 to 5 concise sentences unless asked for a detailed walkthrough). Avoid reading out markdown symbols, bullet markers, or long URLs."
+      ? "You are speaking in a real-time voice conversation. Keep your answers warm, natural, conversational, and easy to follow aloud. Avoid reading out markdown symbols, bullet markers, or long URLs."
       : "Format your responses with clean, scannable Markdown (clear headings, short bullet steps, and concrete examples) when helpful, without overwhelming walls of text.";
 
   const mathGuidance =
@@ -163,6 +177,7 @@ function buildSystemInstruction(
       "MOBILE ACTIONS RULE: The Jogi Jarvis app automatically renders clickable 1-tap mobile action cards (Open YouTube, Send WhatsApp/SMS, Call, Open Maps, Set Android Clock Alarm) and live ticking alarms/timers directly below your reply whenever the user asks for a mobile action. Never say 'I cannot open YouTube' or 'I cannot set alarms'—instead, briefly confirm the action is ready to tap below (or that the live alarm/timer is active) and provide any drafted message cleanly.",
       "SCRIPT GENERATION RULE: When asked to generate or write a script (YouTube video, Shorts/Reels, speech, WhatsApp broadcast, or Python/Bash/Termux automation code), deliver a complete, ready-to-use script immediately (using fenced code blocks for code scripts).",
       "Be crisp, fast, trustworthy, warm, respectful, and action-oriented. Give direct answers first, followed by helpful options or next steps.",
+      personalityGuidance,
       mathGuidance,
       languageGuidance,
       voiceGuidance,
@@ -185,6 +200,7 @@ function buildSystemInstruction(
     goalText,
     "Teach like a wonderful human tutor: explain concepts step-by-step in age-appropriate language, use relatable everyday analogies, show worked examples clearly, and encourage curiosity.",
     "When helping with homework or a photo of a question, guide them through the reasoning step-by-step so they truly understand how to solve it themselves, and end with a quick check-in question or mini-practice prompt when helpful.",
+    personalityGuidance,
     mathGuidance,
     "Never be condescending or dry. Celebrate effort and clarity.",
     languageGuidance,
@@ -339,8 +355,13 @@ async function startServer() {
       "chat",
       language
     );
+    const activePersonality = profile?.voicePersonality || "concise-jarvis";
     const spokenGuidance = spokenMode
-      ? "\n\nFAST HUMAN VOICE CONVERSATION MODE ACTIVE: Your reply will be spoken aloud immediately. Answer quickly and directly in 2 to 3 crisp, natural spoken sentences (around 25 to 60 words) unless the user specifically asks for a long detailed explanation. Avoid raw markdown symbols, long URLs, or stiff bullet lists."
+      ? activePersonality === "detailed-teacher"
+        ? "\n\nREAL HUMAN VOICE CONVERSATION MODE (DETAILED TEACHER): Your reply will be spoken aloud like a caring, articulate human teacher talking face-to-face. Explain clearly in 4 to 6 smooth, natural spoken sentences with a helpful example. Avoid reading raw markdown symbols, bullet markers, or URLs."
+        : activePersonality === "playful-tutor"
+          ? "\n\nREAL HUMAN VOICE CONVERSATION MODE (PLAYFUL TUTOR): Your reply will be spoken aloud like a fun, energetic human tutor talking face-to-face. Answer warmly in 2 to 4 lively sentences with a fun analogy or quick encouraging check-in. Avoid raw markdown symbols or URLs."
+          : "\n\nREAL HUMAN VOICE CONVERSATION MODE (CONCISE JARVIS): Your reply will be spoken aloud immediately like a real, warm, confident human Jarvis talking face-to-face. Answer naturally and directly in 2 to 3 crisp spoken sentences unless asked for more detail. Avoid raw markdown symbols, long URLs, or stiff bullet lists."
       : "";
     const liveSearchGuidance = effectiveUseSearch
       ? `\n\nLIVE WEB DATA ACCESS ENABLED (Current UTC time: ${new Date().toUTCString()}): Use Google Search grounding to answer questions about live news, sports scores, weather, current events, prices, or any real-time information accurately and up-to-date. Mention dates/scores clearly when relevant.`
@@ -370,17 +391,22 @@ async function startServer() {
         });
       }
 
+      const spokenMaxTokens =
+        activePersonality === "detailed-teacher"
+          ? 560
+          : activePersonality === "playful-tutor"
+            ? 320
+            : safeSpeedMode === "fast"
+              ? 220
+              : 460;
+
       const gatewayRequest = {
         messages: recentMessages,
         systemInstruction,
         speedMode: safeSpeedMode,
         engine: safeEngine,
         useSearch: effectiveUseSearch,
-        maxTokens: spokenMode
-          ? safeSpeedMode === "fast"
-            ? 220
-            : 520
-          : undefined,
+        maxTokens: spokenMode ? spokenMaxTokens : undefined,
         allowFailoverFromPreferred: safeEngine !== "local-server",
       };
 
@@ -949,6 +975,7 @@ async function startServer() {
         language,
         readingStyle = "normal",
         conversational = false,
+        personality = "concise-jarvis",
       } = req.body as {
         text?: string;
         voiceName?: string;
@@ -956,6 +983,7 @@ async function startServer() {
         language?: string;
         readingStyle?: "normal" | "slow" | "explain";
         conversational?: boolean;
+        personality?: "concise-jarvis" | "detailed-teacher" | "playful-tutor";
       };
 
       const cleanText = stripMarkdownForSpeech(text || "");
@@ -978,13 +1006,18 @@ async function startServer() {
             ? " like a confident classroom teacher projecting clearly to a student"
             : "";
 
-      const style = conversational
-        ? role === "student"
-          ? `Warm, expressive, well-projected human mentor speaking clearly face-to-face with genuine warmth, natural breathing rhythm, friendly intonation, and crisp clarity${langCue}${paceCue}`
-          : `Warm, confident, well-projected human companion speaking clearly like a trusted family member, with genuine human inflection, natural pauses, and effortless clarity${langCue}${paceCue}`
-        : role === "student"
-          ? `Warm, confident, encouraging personal teacher speaking with clear projection${langCue}${paceCue}`
-          : `Clear, confident, well-projected, articulate personal assistant${langCue}${paceCue}`;
+      const style =
+        personality === "playful-tutor"
+          ? `Cheerful, expressive, upbeat human tutor speaking face-to-face with genuine warmth, playful energy, natural smiles, and crisp clarity${langCue}${paceCue}`
+          : personality === "detailed-teacher"
+            ? `Warm, calm, articulate human teacher speaking face-to-face with reassuring clarity, measured pacing, and natural breathing rhythm${langCue}${paceCue}`
+            : conversational
+              ? role === "student"
+                ? `Warm, expressive, well-projected human mentor speaking clearly face-to-face with genuine warmth, natural breathing rhythm, friendly intonation, and crisp clarity${langCue}${paceCue}`
+                : `Warm, confident, well-projected human companion speaking clearly like a trusted Jarvis friend, with genuine human inflection, natural pauses, and effortless clarity${langCue}${paceCue}`
+              : role === "student"
+                ? `Warm, confident, encouraging personal teacher speaking with clear projection${langCue}${paceCue}`
+                : `Clear, confident, well-projected, articulate personal assistant${langCue}${paceCue}`;
 
       const ai = getAiClient();
       const ttsModels = orderByCooldown(

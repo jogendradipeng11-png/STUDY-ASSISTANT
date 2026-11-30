@@ -2,6 +2,11 @@ export type AppTab = "assistant" | "live" | "translate" | "read" | "notes" | "fa
 
 export type VoiceName = "Zephyr" | "Kore" | "Puck" | "Charon" | "Fenrir";
 
+export type VoicePersonality =
+  | "concise-jarvis"
+  | "detailed-teacher"
+  | "playful-tutor";
+
 export type ProfileRole = "parent" | "student";
 
 export interface FamilyProfile {
@@ -12,6 +17,7 @@ export interface FamilyProfile {
   grade?: string;
   learningGoal?: string;
   voiceName: VoiceName;
+  voicePersonality?: VoicePersonality;
   preferredLanguage?: string;
   avatarUrl?: string;
   initials: string;

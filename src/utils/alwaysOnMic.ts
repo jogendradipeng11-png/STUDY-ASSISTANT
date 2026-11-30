@@ -21,6 +21,8 @@ export interface AlwaysOnMicOptions {
   onLevel?: (level: number) => void;
   /** Called when speech starts being captured */
   onSpeechStart?: () => void;
+  /** Called immediately when the user speaks over Jarvis during barge-in mode so playback stops mid-sentence */
+  onBargeIn?: () => void;
   /** Called when a complete spoken utterance is ready */
   onUtterance: (utterance: AlwaysOnUtterance) => void;
   /** Called if microphone cannot be acquired */
@@ -123,15 +125,15 @@ function encodePcm16ChunksToWavBase64(
 }
 
 /**
- * Persistent, 100% silent always-on microphone listener.
+ * Persistent, 100% silent always-on microphone listener with real human mid-speech barge-in.
  *
  * Keeps ONE single getUserMedia MediaStream open for the entire session so the
  * browser/OS microphone indicator stays solidly ON and completely SILENT (no
  * Android/iOS SpeechRecognition start/stop chimes and zero ON/OFF toggling).
  *
- * Uses an in-memory 16kHz PCM rolling pre-roll buffer + adaptive noise-floor VAD
- * to capture crisp speech utterances without ever restarting hardware tracks or
- * cycling MediaRecorder.
+ * Supports `setBargeInMode(true)` while Jarvis is speaking so if the user speaks
+ * mid-sentence, Jarvis immediately stops speaking and captures the user's words
+ * cleanly from the very first syllable using the rolling PCM pre-roll buffer.
  */
 export class AlwaysOnSilentMic {
   private stream: MediaStream | null = null;
@@ -142,6 +144,7 @@ export class AlwaysOnSilentMic {
 
   private running = false;
   private paused = false;
+  private bargeInMode = false;
   private suppressUntil = 0;
 
   private preRollChunks: Int16Array[] = [];
@@ -164,7 +167,10 @@ export class AlwaysOnSilentMic {
       "silenceMs" | "maxUtteranceMs" | "minSpeechMs" | "preRollMs" | "baseThreshold"
     >
   > &
-    Pick<AlwaysOnMicOptions, "onLevel" | "onSpeechStart" | "onUtterance" | "onError">;
+    Pick<
+      AlwaysOnMicOptions,
+      "onLevel" | "onSpeechStart" | "onBargeIn" | "onUtterance" | "onError"
+    >;
 
   constructor(options: AlwaysOnMicOptions) {
     this.options = {
@@ -175,6 +181,7 @@ export class AlwaysOnSilentMic {
       baseThreshold: options.baseThreshold ?? 0.017,
       onLevel: options.onLevel,
       onSpeechStart: options.onSpeechStart,
+      onBargeIn: options.onBargeIn,
       onUtterance: options.onUtterance,
       onError: options.onError,
     };
@@ -254,11 +261,31 @@ export class AlwaysOnSilentMic {
   setPaused(paused: boolean) {
     this.paused = paused;
     if (paused) {
+      this.bargeInMode = false;
       this.resetBuffers();
       this.smoothedLevel = 0;
       this.options.onLevel?.(0);
     } else if (this.audioCtx && this.audioCtx.state === "suspended") {
       void this.audioCtx.resume().catch(() => {});
+    }
+  }
+
+  /**
+   * Enables real human mid-speech barge-in listening while Jarvis is speaking.
+   * Uses a slightly higher speech threshold paired with hardware echo cancellation so
+   * speaker echo does not false-trigger, while the user speaking immediately cuts off
+   * Jarvis and captures their interrupting words from the very first syllable.
+   */
+  setBargeInMode(active: boolean) {
+    this.bargeInMode = active;
+    if (active) {
+      this.paused = false;
+      this.resetBuffers();
+      // Brief 180ms guard right as speaker playback begins to ignore initial speaker click
+      this.suppressUntil = Math.max(this.suppressUntil, Date.now() + 180);
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        void this.audioCtx.resume().catch(() => {});
+      }
     }
   }
 
@@ -292,6 +319,7 @@ export class AlwaysOnSilentMic {
   stop(stopStreamTracks = true) {
     this.running = false;
     this.paused = false;
+    this.bargeInMode = false;
     this.resetBuffers();
 
     if (this.processorNode) {
@@ -361,8 +389,8 @@ export class AlwaysOnSilentMic {
 
     const pcm16 = downsampleFloat32ToInt16(samples, sampleRate, TARGET_SAMPLE_RATE);
 
-    // Adaptive ambient noise floor when not currently speaking
-    if (!this.inSpeech) {
+    // Adaptive ambient noise floor when not currently speaking and not in barge-in playback
+    if (!this.inSpeech && !this.bargeInMode) {
       const clampedRms = Math.min(0.03, rms);
       this.noiseFloor = Math.max(
         0.004,
@@ -370,11 +398,14 @@ export class AlwaysOnSilentMic {
       );
     }
 
-    const onsetThreshold = Math.max(this.options.baseThreshold, this.noiseFloor * 2.35);
+    const onsetThreshold = this.bargeInMode
+      ? Math.max(this.options.baseThreshold * 2.1, this.noiseFloor * 3.4, 0.034)
+      : Math.max(this.options.baseThreshold, this.noiseFloor * 2.35);
+    const requiredFrames = this.bargeInMode ? 3 : 2;
     const sustainThreshold = Math.max(this.options.baseThreshold * 0.72, this.noiseFloor * 1.75);
 
     if (!this.inSpeech) {
-      // Keep rolling pre-roll buffer
+      // Keep rolling pre-roll buffer so the very first interrupting word is never cut off
       this.preRollChunks.push(pcm16);
       this.preRollSamples += pcm16.length;
       while (this.preRollSamples > this.maxPreRollSamples && this.preRollChunks.length > 1) {
@@ -387,7 +418,9 @@ export class AlwaysOnSilentMic {
       if (rms >= onsetThreshold) {
         this.consecutiveVoiceFrames += 1;
         this.peakRms = Math.max(this.peakRms, rms);
-        if (this.consecutiveVoiceFrames >= 2) {
+        if (this.consecutiveVoiceFrames >= requiredFrames) {
+          const wasBargeIn = this.bargeInMode;
+          this.bargeInMode = false;
           this.inSpeech = true;
           this.speechStartedAt = now;
           this.lastVoiceAt = now;
@@ -396,6 +429,9 @@ export class AlwaysOnSilentMic {
           this.utteranceSamples = this.preRollSamples;
           this.preRollChunks = [];
           this.preRollSamples = 0;
+          if (wasBargeIn) {
+            this.options.onBargeIn?.();
+          }
           this.options.onSpeechStart?.();
         }
       } else {

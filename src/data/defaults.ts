@@ -1,4 +1,9 @@
-import type { FamilyProfile, StudyNote, VoiceName } from "../types";
+import type {
+  FamilyProfile,
+  StudyNote,
+  VoiceName,
+  VoicePersonality,
+} from "../types";
 
 export const STUDY_DESK_HERO_URL =
   "/src/assets/images/hero_study_desk_1795584490604.jpg";
@@ -19,6 +24,32 @@ export const VOICE_OPTIONS: Array<{
   { id: "Puck", label: "Puck", tone: "Friendly & lively guide" },
   { id: "Charon", label: "Charon", tone: "Steady & composed" },
   { id: "Fenrir", label: "Fenrir", tone: "Deep & reassuring" },
+];
+
+export const VOICE_PERSONALITY_OPTIONS: Array<{
+  id: VoicePersonality;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    id: "concise-jarvis",
+    label: "Concise Jarvis",
+    shortLabel: "Concise Jarvis",
+    description: "Warm, crisp, real-human Jarvis replies (short & direct)",
+  },
+  {
+    id: "detailed-teacher",
+    label: "Detailed Teacher",
+    shortLabel: "Detailed Teacher",
+    description: "Thorough step-by-step explanations with examples",
+  },
+  {
+    id: "playful-tutor",
+    label: "Playful Tutor",
+    shortLabel: "Playful Tutor",
+    description: "Fun analogies, upbeat energy & encouraging mini-checks",
+  },
 ];
 
 export const SUBJECT_LIST = [

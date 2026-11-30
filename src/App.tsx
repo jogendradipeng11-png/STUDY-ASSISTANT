@@ -1182,6 +1182,9 @@ function AppContent() {
               onChangeLanguage={(lang) =>
                 handleUpdateProfile({ ...activeProfile, preferredLanguage: lang })
               }
+              onChangePersonality={(voicePersonality) =>
+                handleUpdateProfile({ ...activeProfile, voicePersonality })
+              }
               onSaveNote={handleAddNote}
               onOpenNote={handleOpenNote}
               onOpenLiveVoice={handleStartQuickVoice}
@@ -1200,6 +1203,9 @@ function AppContent() {
               autoStartSignal={voiceStartSignal}
               onChangeLanguage={(lang) =>
                 handleUpdateProfile({ ...activeProfile, preferredLanguage: lang })
+              }
+              onChangePersonality={(voicePersonality) =>
+                handleUpdateProfile({ ...activeProfile, voicePersonality })
               }
               onSaveNote={handleAddNote}
               onOpenNote={handleOpenNote}

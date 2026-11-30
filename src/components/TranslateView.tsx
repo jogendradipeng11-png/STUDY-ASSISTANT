@@ -381,45 +381,6 @@ export function TranslateView({
           (l) => l.id.toLowerCase() === (targetLanguage || "").toLowerCase()
         )?.bcp47 || "en-IN";
 
-      // Instant live speaking (~25ms) in hands-free mode when browser speechSynthesis is available (zero 2-3s /api/tts wait)
-      if (
-        preserveKeepAlive &&
-        !inlineAudio?.base64 &&
-        typeof window !== "undefined" &&
-        "speechSynthesis" in window
-      ) {
-        window.clearTimeout(timeoutId);
-        if (audioElRef.current) {
-          audioElRef.current.onended = null;
-          audioElRef.current.onerror = null;
-          audioElRef.current.loop = false;
-          audioElRef.current.pause();
-        }
-        const spokeInstant = speakWithChunkedBrowserTts({
-          text,
-          bcp47,
-          isStillCurrent: () => playbackTokenRef.current === myToken,
-          onStart: () => {
-            setSpeakingEntryId(entryId);
-            setLoadingAudioId(null);
-            setIsJarvisSpeaking(true);
-          },
-          onEnd: () => {
-            setSpeakingEntryId(null);
-            setIsJarvisSpeaking(false);
-            notifyComplete();
-          },
-          onError: () => {
-            setSpeakingEntryId(null);
-            setIsJarvisSpeaking(false);
-            notifyComplete();
-          },
-        });
-        if (spokeInstant) {
-          return;
-        }
-      }
-
       try {
         let audioBase64 = inlineAudio?.base64 || "";
         let audioMimeType = inlineAudio?.mimeType || "audio/wav";
@@ -676,14 +637,21 @@ export function TranslateView({
     setHandsFreePhase("listening");
 
     const mic = new AlwaysOnSilentMic({
-      silenceMs: 420,
+      silenceMs: 450,
       maxUtteranceMs: 15000,
       minSpeechMs: 200,
-      preRollMs: 450,
+      preRollMs: 480,
       baseThreshold: 0.016,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
         setAudioLevel(isMutedRef.current ? 0 : level);
+      },
+      onBargeIn: () => {
+        if (!handsFreeActiveRef.current || isMutedRef.current) return;
+        // Stop speaking immediately when either person jumps in mid-sentence
+        stopUnaryPlayback();
+        handsFreeBusyRef.current = false;
+        setHandsFreePhase("hearing");
       },
       onSpeechStart: () => {
         if (!handsFreeActiveRef.current || isMutedRef.current || handsFreeBusyRef.current) return;
@@ -751,7 +719,7 @@ export function TranslateView({
               sameLanguageAnswer: sameLangRef.current,
               recentContext,
               fastMode: true,
-              includeAudio: false,
+              includeAudio: autoSpeakRef.current,
               voiceName: profile.voiceName,
             }),
           });
@@ -841,6 +809,10 @@ export function TranslateView({
 
           if (autoSpeakRef.current && newEntry.text) {
             setHandsFreePhase("speaking");
+            // Allow either speaker to barge in naturally while interpreter is speaking
+            if (!isMutedRef.current) {
+              mic.setBargeInMode(true);
+            }
             const inlineAudio = data.audioBase64
               ? {
                   base64: data.audioBase64,
@@ -853,7 +825,8 @@ export function TranslateView({
               newEntry.targetLanguage || myLangRef.current,
               true,
               () => {
-                resumeSilently(260);
+                mic.setBargeInMode(false);
+                resumeSilently(240);
               },
               inlineAudio
             );

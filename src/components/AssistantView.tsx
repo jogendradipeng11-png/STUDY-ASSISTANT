@@ -43,19 +43,21 @@ import type {
   FamilyProfile,
   MobileActionKind,
   StudyNote,
+  VoicePersonality,
 } from "../types";
-import { STARTER_PROMPTS } from "../data/defaults";
+import {
+  STARTER_PROMPTS,
+  VOICE_PERSONALITY_OPTIONS,
+} from "../data/defaults";
 import { blobToBase64 } from "../utils/audio";
 import {
-  base64ToAudioBlobUrl,
   getSilentKeepAliveWavUrl,
-  playAudioBlobReliably,
   requestAudioWakeLock,
-  speakWithChunkedBrowserTts,
   unlockBrowserSpeech,
   updateJarvisMediaSession,
   type WakeLockHandle,
 } from "../utils/backgroundAudio";
+import { speakPipelinedHumanVoice } from "../utils/humanVoicePlayer";
 import {
   getBrowserSpeechRecognitionCtor,
   resolveSpeechRecLocale,
@@ -163,6 +165,7 @@ interface AssistantViewProps {
   autoNoteEnabled: boolean;
   onUpdateMessages: (profileId: string, messages: ChatMessage[]) => void;
   onChangeLanguage: (language: string) => void;
+  onChangePersonality?: (personality: VoicePersonality) => void;
   onSaveNote: (note: StudyNote) => void;
   onOpenNote: (noteId: string) => void;
   onOpenLiveVoice: () => void;
@@ -207,6 +210,7 @@ export function AssistantView({
   autoNoteEnabled,
   onUpdateMessages,
   onChangeLanguage,
+  onChangePersonality,
   onSaveNote,
   onOpenNote,
   onOpenLiveVoice,
@@ -215,6 +219,8 @@ export function AssistantView({
   onOpenInReader,
 }: AssistantViewProps) {
   const activeLanguage = profile.preferredLanguage || "Auto-Detect";
+  const activePersonality: VoicePersonality =
+    profile.voicePersonality || "concise-jarvis";
   const [input, setInput] = useState("");
   const [composerMode, setComposerMode] = useState<ComposerMode>("chat");
   const [activeMediaTask, setActiveMediaTask] = useState<
@@ -744,11 +750,7 @@ export function AssistantView({
     setSpeakingMessageId(null);
   };
 
-  const speakWithBrowserFallback = (
-    messageId: string,
-    rawText: string,
-    token: number
-  ): boolean => {
+  const resolveAssistantBcp47 = (language: string): string => {
     const langMap: Record<string, string> = {
       English: "en-IN",
       Hindi: "hi-IN",
@@ -770,26 +772,7 @@ export function AssistantView({
       Korean: "ko-KR",
       Chinese: "zh-CN",
     };
-
-    return speakWithChunkedBrowserTts({
-      text: rawText,
-      bcp47: langMap[activeLanguage] || "en-IN",
-      isStillCurrent: () => playbackTokenRef.current === token,
-      onStart: () => {
-        setSpeakingMessageId(messageId);
-        setLoadingTtsId(null);
-      },
-      onEnd: () => {
-        setSpeakingMessageId(null);
-        updateJarvisMediaSession({ title: "Jogi Jarvis", playbackState: "none" });
-        releaseWakeLock();
-      },
-      onError: () => {
-        setSpeakingMessageId(null);
-        updateJarvisMediaSession({ title: "Jogi Jarvis", playbackState: "none" });
-        releaseWakeLock();
-      },
-    });
+    return langMap[language] || "en-IN";
   };
 
   const speakText = async (
@@ -814,132 +797,78 @@ export function AssistantView({
     const myToken = playbackTokenRef.current;
     const controller = new AbortController();
     ttsAbortRef.current = controller;
-    let timedOut = false;
-    const timeoutId = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 15000);
 
     setLoadingTtsId(messageId);
     setErrorMsg(null);
 
-    // Instant voice playback (~25ms) for automatic quick spoken replies after asking, or when offline / in TTS cooldown
-    const canInstantBrowserSpeak =
-      preserveKeepAlive &&
-      typeof window !== "undefined" &&
-      "speechSynthesis" in window;
+    const lockTitle =
+      text
+        .replace(/[#*_>`~[\]()]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 68) || "Jogi Jarvis Voice Reply";
 
-    if (
-      canInstantBrowserSpeak ||
-      (typeof navigator !== "undefined" && !navigator.onLine) ||
-      Date.now() < ttsCooldownUntilRef.current
-    ) {
-      window.clearTimeout(timeoutId);
-      if (audioElRef.current) {
-        audioElRef.current.onended = null;
-        audioElRef.current.onerror = null;
-        audioElRef.current.loop = false;
-        audioElRef.current.pause();
-      }
-      const ok = speakWithBrowserFallback(messageId, text, myToken);
-      if (ok) {
-        return;
-      }
-      if (!canInstantBrowserSpeak) {
-        setLoadingTtsId(null);
-        return;
-      }
-    }
+    const audio = getAudioElement();
+    revokeActiveBlobUrl();
 
     try {
-      const res = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+      await speakPipelinedHumanVoice({
+        text,
+        voiceName: profile.voiceName,
+        role: profile.role,
+        language: activeLanguage,
+        bcp47: resolveAssistantBcp47(activeLanguage),
+        personality: activePersonality,
+        audioEl: audio,
         signal: controller.signal,
-        body: JSON.stringify({
-          text,
-          voiceName: profile.voiceName,
-          role: profile.role,
-          language: activeLanguage,
-          conversational: true,
-        }),
-      });
-      window.clearTimeout(timeoutId);
-      const data = await res.json();
-      if (playbackTokenRef.current !== myToken) return;
-      if (!res.ok || !data.audioBase64) {
-        if (res.status === 429 || res.status === 402 || res.status === 403) {
+        isStillCurrent: () => playbackTokenRef.current === myToken,
+        skipServerTts: Date.now() < ttsCooldownUntilRef.current,
+        onQuotaCooldown: () => {
           ttsCooldownUntilRef.current = Date.now() + 10 * 60 * 1000;
-        }
-        throw new Error(data.error || "Could not generate speech audio.");
-      }
-
-      const audio = getAudioElement();
-      revokeActiveBlobUrl();
-      const blobUrl = base64ToAudioBlobUrl(
-        data.audioBase64,
-        data.mimeType || "audio/wav"
-      );
-      activeAudioBlobUrlRef.current = blobUrl;
-
-      await playAudioBlobReliably(audio, blobUrl);
-      if (playbackTokenRef.current !== myToken) {
-        audio.pause();
+        },
+        onStart: () => {
+          if (playbackTokenRef.current !== myToken) return;
+          setSpeakingMessageId(messageId);
+          setLoadingTtsId(null);
+          bindLockScreenControls(lockTitle, "playing");
+          void acquireWakeLock();
+        },
+        onEnd: () => {
+          if (playbackTokenRef.current === myToken) {
+            setSpeakingMessageId(null);
+            setLoadingTtsId(null);
+            revokeActiveBlobUrl();
+            updateJarvisMediaSession({
+              title: "Jogi Jarvis",
+              playbackState: "none",
+            });
+            releaseWakeLock();
+          }
+        },
+        onError: () => {
+          if (playbackTokenRef.current === myToken) {
+            setSpeakingMessageId(null);
+            setLoadingTtsId(null);
+            revokeActiveBlobUrl();
+            updateJarvisMediaSession({
+              title: "Jogi Jarvis",
+              playbackState: "none",
+            });
+            releaseWakeLock();
+          }
+        },
+      });
+    } catch (err) {
+      if (playbackTokenRef.current !== myToken || controller.signal.aborted) {
         return;
       }
-
-      setSpeakingMessageId(messageId);
-      setLoadingTtsId(null);
-
-      const lockTitle =
-        text
-          .replace(/[#*_>`~[\]()]/g, " ")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 68) || "Jogi Jarvis Voice Reply";
-      bindLockScreenControls(lockTitle, "playing");
-      void acquireWakeLock();
-
-      audio.onended = () => {
-        if (playbackTokenRef.current === myToken) {
-          setSpeakingMessageId(null);
-          revokeActiveBlobUrl();
-          updateJarvisMediaSession({ title: "Jogi Jarvis", playbackState: "none" });
-          releaseWakeLock();
-        }
-      };
-      audio.onerror = () => {
-        if (playbackTokenRef.current === myToken) {
-          setSpeakingMessageId(null);
-          revokeActiveBlobUrl();
-          updateJarvisMediaSession({ title: "Jogi Jarvis", playbackState: "none" });
-          releaseWakeLock();
-        }
-      };
-    } catch (err) {
-      window.clearTimeout(timeoutId);
-      // Only stop silently if user explicitly cancelled/replaced playback (token changed)
-      if (playbackTokenRef.current !== myToken) return;
-      if (controller.signal.aborted && !timedOut) return;
-
-      // Stop silent keep-alive before falling back to browser speech synthesis
-      if (audioElRef.current) {
-        audioElRef.current.onended = null;
-        audioElRef.current.onerror = null;
-        audioElRef.current.loop = false;
-        audioElRef.current.pause();
-      }
-      const fellBack = speakWithBrowserFallback(messageId, text, myToken);
-      if (!fellBack) {
-        setSpeakingMessageId(null);
-        updateJarvisMediaSession({ title: "Jogi Jarvis", playbackState: "none" });
-        releaseWakeLock();
-        setErrorMsg(
-          err instanceof Error ? err.message : "Audio playback failed."
-        );
-      }
+      setSpeakingMessageId(null);
+      updateJarvisMediaSession({ title: "Jogi Jarvis", playbackState: "none" });
+      releaseWakeLock();
+      setErrorMsg(
+        err instanceof Error ? err.message : "Audio playback failed."
+      );
     } finally {
-      window.clearTimeout(timeoutId);
       if (playbackTokenRef.current === myToken) {
         setLoadingTtsId(null);
       }
@@ -2152,6 +2081,28 @@ export function AssistantView({
             <Zap className="h-3.5 w-3.5" />
             <span>{speedMode === "fast" ? "Fast Mode" : "Deep Math"}</span>
           </button>
+
+          {onChangePersonality && (
+            <label
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border bg-white border-slate-200 text-slate-700 whitespace-nowrap shrink-0"
+              title="Choose Jarvis Personality — adjusts tone and explanation depth"
+            >
+              <select
+                aria-label="Jarvis Personality"
+                value={activePersonality}
+                onChange={(e) =>
+                  onChangePersonality(e.target.value as VoicePersonality)
+                }
+                className="bg-transparent text-xs font-medium text-slate-800 focus:outline-none cursor-pointer"
+              >
+                {VOICE_PERSONALITY_OPTIONS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.shortLabel}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
 
           <label
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 transition-colors ${
