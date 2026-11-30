@@ -297,3 +297,266 @@ export async function speakPipelinedHumanVoice(
 
   finishOnce();
 }
+
+function cleanSpeechText(rawText: string): string {
+  return rawText
+    .replace(/```[\s\S]*?```/g, " I have included the code on your screen. ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/[*_~>]+/g, " ")
+    .replace(/\n{2,}/g, ". ")
+    .replace(/\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export type StreamingHumanVoiceOptions = Omit<PipelinedHumanVoiceOptions, "text">;
+
+interface QueuedSpeechItem {
+  text: string;
+  fetchPromise: Promise<TtsFetchResult> | null;
+}
+
+/**
+ * Real-time streaming voice player: accepts live LLM text deltas as they stream in,
+ * immediately starts synthesizing Sentence 1 in parallel as soon as the first sentence
+ * or clause completes (zero waiting for the full reply!), and plays each sentence
+ * back-to-back with instant AbortSignal barge-in interruption.
+ */
+export class StreamingHumanVoiceQueue {
+  private readonly options: StreamingHumanVoiceOptions;
+  private buffer = "";
+  private readonly queue: QueuedSpeechItem[] = [];
+  private isInputDone = false;
+  private isPumping = false;
+  private didStart = false;
+  private didEnd = false;
+  private firstChunkDispatched = false;
+  private serverTtsFailed = false;
+  private resolveCompletion: (() => void) | null = null;
+  private readonly completionPromise: Promise<void>;
+
+  constructor(options: StreamingHumanVoiceOptions) {
+    this.options = options;
+    this.serverTtsFailed =
+      Boolean(options.skipServerTts) ||
+      (typeof navigator !== "undefined" && !navigator.onLine);
+    this.completionPromise = new Promise<void>((resolve) => {
+      this.resolveCompletion = resolve;
+    });
+    options.signal.addEventListener(
+      "abort",
+      () => {
+        this.queue.length = 0;
+        try {
+          options.audioEl.pause();
+        } catch {
+          // ignore
+        }
+        this.finishOnce();
+      },
+      { once: true }
+    );
+  }
+
+  public pushDelta(delta: string): void {
+    if (!delta || this.options.signal.aborted || !this.options.isStillCurrent()) {
+      return;
+    }
+    this.buffer += delta;
+    this.extractReadySentences();
+  }
+
+  public async finish(): Promise<void> {
+    this.isInputDone = true;
+    const leftover = cleanSpeechText(this.buffer);
+    this.buffer = "";
+    if (leftover) {
+      this.enqueueChunk(leftover);
+    }
+    if (!this.isPumping && this.queue.length === 0) {
+      this.finishOnce();
+    } else {
+      void this.pump();
+    }
+    return this.completionPromise;
+  }
+
+  private extractReadySentences(): void {
+    // Keep extracting ready sentences while buffer contains sentence endings
+    while (true) {
+      const sentenceMatch = this.buffer.match(/^([\s\S]*?[.!?।॥\n])(?:\s+|$)([\s\S]*)$/);
+      if (sentenceMatch) {
+        const candidate = cleanSpeechText(sentenceMatch[1]);
+        this.buffer = sentenceMatch[2] || "";
+        if (candidate) {
+          this.enqueueChunk(candidate);
+        }
+        continue;
+      }
+
+      // For the very first chunk, split early on a natural clause boundary (>= 55 chars) so audio starts ultra-fast
+      if (!this.firstChunkDispatched && this.buffer.length >= 65) {
+        const clauseMatch = this.buffer.match(/^([\s\S]{40,120}?[,;:])\s+([\s\S]+)$/);
+        if (clauseMatch) {
+          const candidate = cleanSpeechText(clauseMatch[1]);
+          this.buffer = clauseMatch[2] || "";
+          if (candidate) {
+            this.enqueueChunk(candidate);
+          }
+          continue;
+        }
+      }
+
+      // Prevent overly long single chunks without punctuation
+      if (this.buffer.length >= 180) {
+        const splitIdx = this.buffer.lastIndexOf(" ", 160);
+        if (splitIdx > 40) {
+          const candidate = cleanSpeechText(this.buffer.slice(0, splitIdx));
+          this.buffer = this.buffer.slice(splitIdx + 1);
+          if (candidate) {
+            this.enqueueChunk(candidate);
+          }
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  private enqueueChunk(text: string): void {
+    if (!text || this.options.signal.aborted || !this.options.isStillCurrent()) {
+      return;
+    }
+    this.firstChunkDispatched = true;
+
+    let fetchPromise: Promise<TtsFetchResult> | null = null;
+    if (!this.serverTtsFailed) {
+      fetchPromise = fetchHumanTtsChunk(text, this.options);
+      fetchPromise.catch(() => undefined);
+    }
+
+    this.queue.push({ text, fetchPromise });
+    void this.pump();
+  }
+
+  private async pump(): Promise<void> {
+    if (this.isPumping) return;
+    this.isPumping = true;
+
+    try {
+      while (this.queue.length > 0) {
+        if (this.options.signal.aborted || !this.options.isStillCurrent()) {
+          this.queue.length = 0;
+          break;
+        }
+
+        const item = this.queue.shift()!;
+        let playedViaServer = false;
+
+        if (!this.serverTtsFailed && item.fetchPromise) {
+          try {
+            const audioData = await item.fetchPromise;
+            if (this.options.signal.aborted || !this.options.isStillCurrent()) {
+              break;
+            }
+            const blobUrl = base64ToAudioBlobUrl(
+              audioData.audioBase64,
+              audioData.mimeType
+            );
+            try {
+              if (!this.didStart) {
+                this.didStart = true;
+                this.options.onStart?.();
+              }
+              await playAudioBlobReliably(this.options.audioEl, blobUrl);
+
+              if (this.options.signal.aborted || !this.options.isStillCurrent()) {
+                try {
+                  this.options.audioEl.pause();
+                } catch {
+                  // ignore
+                }
+                URL.revokeObjectURL(blobUrl);
+                break;
+              }
+
+              await new Promise<void>((resolve) => {
+                let settled = false;
+                const done = () => {
+                  if (settled) return;
+                  settled = true;
+                  this.options.audioEl.onended = null;
+                  this.options.audioEl.onerror = null;
+                  this.options.signal.removeEventListener("abort", onAbort);
+                  resolve();
+                };
+                const onAbort = () => {
+                  try {
+                    this.options.audioEl.pause();
+                  } catch {
+                    // ignore
+                  }
+                  done();
+                };
+                this.options.signal.addEventListener("abort", onAbort, { once: true });
+                this.options.audioEl.onended = done;
+                this.options.audioEl.onerror = done;
+              });
+
+              URL.revokeObjectURL(blobUrl);
+              playedViaServer = true;
+            } catch {
+              URL.revokeObjectURL(blobUrl);
+            }
+          } catch {
+            this.serverTtsFailed = true;
+          }
+        }
+
+        if (!playedViaServer) {
+          if (this.options.signal.aborted || !this.options.isStillCurrent()) {
+            break;
+          }
+          await new Promise<void>((resolve) => {
+            const ok = speakWithChunkedBrowserTts({
+              text: item.text,
+              bcp47: this.options.bcp47,
+              isStillCurrent: () =>
+                this.options.isStillCurrent() && !this.options.signal.aborted,
+              onStart: () => {
+                if (!this.didStart) {
+                  this.didStart = true;
+                  this.options.onStart?.();
+                }
+              },
+              onEnd: resolve,
+              onError: resolve,
+            });
+            if (!ok) resolve();
+          });
+        }
+      }
+    } finally {
+      this.isPumping = false;
+      if (
+        this.options.signal.aborted ||
+        !this.options.isStillCurrent() ||
+        (this.isInputDone && this.queue.length === 0)
+      ) {
+        this.finishOnce();
+      }
+    }
+  }
+
+  private finishOnce(): void {
+    if (this.didEnd) return;
+    this.didEnd = true;
+    this.options.onEnd?.();
+    this.resolveCompletion?.();
+  }
+}

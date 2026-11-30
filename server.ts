@@ -3139,7 +3139,7 @@ async function startServer() {
             liveSession = null;
           }
 
-          // If Gemini Live is missing a key or currently cooling down from a quota/1011 error,
+          // If Gemini Live is missing a key or currently cooling down briefly from a quota/upstream error,
           // immediately switch the client into Free Hands-Free Live Voice mode with zero errors.
           if (!hasGeminiKey() || isModelCoolingDown("gemini-live", "gemini-3.8-live")) {
             sendSafe({
@@ -3162,10 +3162,13 @@ async function startServer() {
           };
 
           let switchedToFallback = false;
+          let isEstablishing = true;
+          let lastHandshakeErr = "";
           const triggerHandsFreeFallback = (rawReason: string) => {
             if (switchedToFallback || isClosing) return;
             switchedToFallback = true;
-            markModelCooldown("gemini-live", "gemini-3.8-live", 15 * 60 * 1000);
+            // Short 45s cooldown so transient Live API hiccups recover quickly instead of locking out for 15 minutes
+            markModelCooldown("gemini-live", "gemini-3.8-live", 45 * 1000);
             if (liveSession) {
               try {
                 liveSession.close();
@@ -3289,7 +3292,11 @@ async function startServer() {
                   : ev?.error?.message ||
                     ev?.message ||
                     "Live voice connection encountered an error.";
-              console.error("[Live API error]", rawErr, e);
+              console.error("[Live API error]", rawErr);
+              if (isEstablishing) {
+                lastHandshakeErr = rawErr;
+                return;
+              }
               if (isLiveQuotaOrUnavailableError(rawErr)) {
                 triggerHandsFreeFallback(rawErr);
                 return;
@@ -3301,6 +3308,10 @@ async function startServer() {
               const ev = closeEv as { code?: number; reason?: string };
               if (ev?.reason) {
                 console.error("[Live API close]", ev.code, ev.reason);
+              }
+              if (isEstablishing) {
+                lastHandshakeErr = `code=${ev?.code ?? "unknown"} reason=${ev?.reason || "closed during setup"}`;
+                return;
               }
               if (!isClosing && !switchedToFallback) {
                 const reasonText = ev?.reason || "";
@@ -3335,44 +3346,54 @@ async function startServer() {
             systemInstruction,
           };
 
+          const tryConnectLive = async (
+            config: Record<string, unknown>,
+            label: string
+          ) => {
+            lastHandshakeErr = "";
+            const session = await ai.live.connect({
+              model: "gemini-3.8-live",
+              config,
+              callbacks: liveCallbacks,
+            });
+            // Brief sanity check in case setup rejected asynchronously
+            if (lastHandshakeErr) {
+              try {
+                session.close();
+              } catch {
+                // ignore
+              }
+              throw new Error(`${label}: ${lastHandshakeErr}`);
+            }
+            return session;
+          };
+
           try {
             if (isInterpreter) {
-              liveSession = await ai.live.connect({
-                model: "gemini-3.8-live",
-                config: baseLiveConfig,
-                callbacks: liveCallbacks,
-              });
+              liveSession = await tryConnectLive(baseLiveConfig, "interpreter");
             } else {
               try {
-                liveSession = await ai.live.connect({
-                  model: "gemini-3.8-live",
-                  config: {
+                liveSession = await tryConnectLive(
+                  {
                     ...baseLiveConfig,
                     tools: [{ googleSearch: {} }],
                   },
-                  callbacks: liveCallbacks,
-                });
+                  "live+search"
+                );
               } catch (liveWithSearchErr) {
                 const errText =
                   liveWithSearchErr instanceof Error
                     ? liveWithSearchErr.message
                     : String(liveWithSearchErr);
-                if (isLiveQuotaOrUnavailableError(errText)) {
-                  triggerHandsFreeFallback(errText);
-                  return;
-                }
                 console.warn(
-                  "[Live API] Retrying without googleSearch tool:",
+                  "[Live API] Retrying clean gemini-3.8-live without googleSearch tool:",
                   errText
                 );
-                liveSession = await ai.live.connect({
-                  model: "gemini-3.8-live",
-                  config: baseLiveConfig,
-                  callbacks: liveCallbacks,
-                });
+                liveSession = await tryConnectLive(baseLiveConfig, "live-clean");
               }
             }
           } catch (connectErr) {
+            isEstablishing = false;
             const errText =
               connectErr instanceof Error
                 ? connectErr.message
@@ -3381,6 +3402,7 @@ async function startServer() {
             return;
           }
 
+          isEstablishing = false;
           if (switchedToFallback) return;
 
           // Session is now assigned and setupComplete has finished

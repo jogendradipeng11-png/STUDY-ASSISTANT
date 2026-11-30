@@ -53,7 +53,10 @@ import {
   type BrowserSpeechRecognition,
 } from "../utils/speechRecognition";
 import { AlwaysOnSilentMic } from "../utils/alwaysOnMic";
-import { speakPipelinedHumanVoice } from "../utils/humanVoicePlayer";
+import {
+  speakPipelinedHumanVoice,
+  StreamingHumanVoiceQueue,
+} from "../utils/humanVoicePlayer";
 
 interface LiveVoiceViewProps {
   profile: FamilyProfile;
@@ -575,7 +578,49 @@ export function LiveVoiceView({
         const chatController = new AbortController();
         chatAbortRef.current = chatController;
 
+        stopFallbackPlayback();
+        const myToken = speakTokenRef.current;
+        const isCurrent = () => speakTokenRef.current === myToken;
+        const speakController = new AbortController();
+        speakAbortRef.current = speakController;
+
+        if (!fallbackAudioElRef.current) {
+          fallbackAudioElRef.current = new Audio();
+        }
+
+        const voiceQueue = new StreamingHumanVoiceQueue({
+          voiceName: selectedVoice,
+          role: profile.role,
+          language: activeLanguage,
+          bcp47: resolveLanguageBcp47(activeLanguage),
+          personality: activePersonality,
+          audioEl: fallbackAudioElRef.current,
+          signal: speakController.signal,
+          isStillCurrent: isCurrent,
+          skipServerTts: Date.now() < ttsCooldownUntilRef.current,
+          onQuotaCooldown: () => {
+            ttsCooldownUntilRef.current = Date.now() + 2 * 60 * 1000;
+          },
+          onStart: () => {
+            if (!isCurrent()) return;
+            setIsTurnProcessing(false);
+            setIsJarvisSpeaking(true);
+            setHandsFreePhase("speaking");
+            setAudioLevel(0.46);
+            if (handsFreeActiveRef.current && !isMutedRef.current) {
+              alwaysOnMicRef.current?.setBargeInMode(true);
+            }
+          },
+          onEnd: () => {
+            if (!isCurrent()) return;
+            setIsJarvisSpeaking(false);
+            setAudioLevel(0);
+          },
+        });
+
         let reply = "";
+        let streamedAny = false;
+        let firstJarvisChunk = true;
 
         try {
           const chatRes = await fetch("/api/chat", {
@@ -589,68 +634,135 @@ export function LiveVoiceView({
               useSearch: false,
               language: activeLanguage,
               speedMode: "fast",
-              stream: false,
+              stream: true,
               spokenMode: true,
             }),
           });
-          const chatData = (await chatRes.json()) as {
-            reply?: string;
-            error?: string;
-          };
-          if (chatController.signal.aborted) return;
-          if (chatRes.ok && chatData.reply?.trim()) {
-            reply = chatData.reply.trim();
-          } else {
+
+          if (!chatRes.ok) {
+            const errBody = (await chatRes.json().catch(() => ({}))) as {
+              error?: string;
+            };
             throw new Error(
-              chatData.error || "Cloud reply temporarily unavailable."
+              errBody.error || "Cloud reply temporarily unavailable."
             );
           }
+
+          const contentType = chatRes.headers.get("content-type") || "";
+          if (contentType.includes("text/event-stream") && chatRes.body) {
+            const reader = chatRes.body.getReader();
+            const decoder = new TextDecoder();
+            let sseBuffer = "";
+
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (chatController.signal.aborted || !isCurrent()) break;
+
+              sseBuffer += decoder.decode(value, { stream: true });
+              const events = sseBuffer.split("\n\n");
+              sseBuffer = events.pop() || "";
+
+              for (const evt of events) {
+                const line = evt
+                  .split("\n")
+                  .find((l) => l.startsWith("data:"));
+                if (!line) continue;
+                const jsonStr = line.slice(5).trim();
+                if (!jsonStr) continue;
+                try {
+                  const payload = JSON.parse(jsonStr) as {
+                    delta?: string;
+                    error?: string;
+                    done?: boolean;
+                  };
+                  if (payload.error) {
+                    throw new Error(payload.error);
+                  }
+                  if (payload.delta) {
+                    streamedAny = true;
+                    reply += payload.delta;
+                    // Write live on screen AND start synthesizing Sentence 1 in parallel immediately!
+                    appendTranscriptChunk("jarvis", payload.delta, firstJarvisChunk);
+                    firstJarvisChunk = false;
+                    voiceQueue.pushDelta(payload.delta);
+                  }
+                } catch (parseErr) {
+                  if (parseErr instanceof Error && parseErr.message && !(parseErr instanceof SyntaxError)) {
+                    throw parseErr;
+                  }
+                }
+              }
+            }
+          } else {
+            const chatData = (await chatRes.json()) as {
+              reply?: string;
+              error?: string;
+            };
+            if (chatData.reply?.trim()) {
+              reply = chatData.reply.trim();
+              appendTranscriptChunk("jarvis", reply, true);
+              voiceQueue.pushDelta(reply);
+              streamedAny = true;
+            } else {
+              throw new Error(
+                chatData.error || "Cloud reply temporarily unavailable."
+              );
+            }
+          }
         } catch (cloudErr) {
-          if (chatController.signal.aborted) return;
-          // Seamless offline / zero-quota fallback to on-device Local LLM if cached/ready
-          const readyLocalKey = getReadyLocalModelKey();
-          if (readyLocalKey) {
-            const localReply = await generateLocalLlmPrompt({
-              modelKey: readyLocalKey,
-              systemPrompt: `You are Jogi Jarvis, a warm, helpful spoken voice assistant for ${profile.name} (${profile.role}). Reply in 2 to 4 clear, natural spoken sentences in ${activeLanguage === "Auto-Detect" ? "the same language as the user" : activeLanguage}. Do not use markdown formatting.`,
-              userPrompt: cleanPrompt,
-              maxTokens: 280,
-              temperature: 0.4,
-            });
-            if (localReply.trim()) {
-              reply = localReply.trim();
+          if (chatController.signal.aborted || !isCurrent()) return;
+          if (!streamedAny) {
+            // Seamless offline / zero-quota fallback to on-device Local LLM if cached/ready
+            const readyLocalKey = getReadyLocalModelKey();
+            if (readyLocalKey) {
+              const localReply = await generateLocalLlmPrompt({
+                modelKey: readyLocalKey,
+                systemPrompt: `You are Jogi Jarvis, a warm, helpful spoken voice assistant for ${profile.name} (${profile.role}). Reply in 2 to 4 clear, natural spoken sentences in ${activeLanguage === "Auto-Detect" ? "the same language as the user" : activeLanguage}. Do not use markdown formatting.`,
+                userPrompt: cleanPrompt,
+                maxTokens: 280,
+                temperature: 0.4,
+              });
+              if (localReply.trim()) {
+                reply = localReply.trim();
+                appendTranscriptChunk("jarvis", reply, true);
+                voiceQueue.pushDelta(reply);
+              } else {
+                throw cloudErr;
+              }
             } else {
               throw cloudErr;
             }
-          } else {
-            throw cloudErr;
           }
         }
 
-        if (chatController.signal.aborted) return;
+        if (chatController.signal.aborted || !isCurrent()) return;
 
-        fallbackHistoryRef.current = [
-          ...fallbackHistoryRef.current,
-          { role: "assistant" as const, content: reply },
-        ].slice(-14);
-        appendTranscriptChunk("jarvis", reply, true);
+        const finalReply = reply.trim();
+        if (finalReply) {
+          fallbackHistoryRef.current = [
+            ...fallbackHistoryRef.current,
+            { role: "assistant" as const, content: finalReply },
+          ].slice(-14);
 
-        if (!sessionPointsAwardedRef.current) {
-          sessionPointsAwardedRef.current = true;
-          onStudySessionComplete?.(profile.id, "Live Voice study session");
+          if (!sessionPointsAwardedRef.current) {
+            sessionPointsAwardedRef.current = true;
+            onStudySessionComplete?.(profile.id, "Live Voice study session");
+          }
         }
 
         setIsTurnProcessing(false);
+        await voiceQueue.finish();
 
-        await speakJarvisReply(reply, () => {
-          isBusyTurnRef.current = false;
-          if (handsFreeActiveRef.current) {
-            setHandsFreePhase("listening");
-            alwaysOnMicRef.current?.setBargeInMode(false);
-            alwaysOnMicRef.current?.suppressForMs(240);
-            alwaysOnMicRef.current?.setPaused(isMutedRef.current);
-          }
-        });
+        if (!isCurrent() || chatController.signal.aborted) return;
+
+        isBusyTurnRef.current = false;
+        if (handsFreeActiveRef.current) {
+          setHandsFreePhase("listening");
+          alwaysOnMicRef.current?.setBargeInMode(false);
+          alwaysOnMicRef.current?.suppressForMs(220);
+          alwaysOnMicRef.current?.setPaused(isMutedRef.current);
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
@@ -672,10 +784,12 @@ export function LiveVoiceView({
     },
     [
       activeLanguage,
+      activePersonality,
       appendTranscriptChunk,
       onStudySessionComplete,
       profile,
-      speakJarvisReply,
+      selectedVoice,
+      stopFallbackPlayback,
       subject,
     ]
   );
@@ -700,11 +814,11 @@ export function LiveVoiceView({
     setLiveInterimText("");
 
     const mic = new AlwaysOnSilentMic({
-      silenceMs: 480,
+      silenceMs: 360,
       maxUtteranceMs: 16000,
-      minSpeechMs: 200,
+      minSpeechMs: 180,
       preRollMs: 480,
-      baseThreshold: 0.017,
+      baseThreshold: 0.016,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
         setAudioLevel(isMutedRef.current ? 0 : level);
