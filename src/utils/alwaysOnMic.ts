@@ -74,10 +74,158 @@ function downsampleFloat32ToInt16(
   return out;
 }
 
+export interface FarFieldBoostState {
+  smoothedGain: number;
+  noiseFloor: number;
+}
+
+export function createFarFieldBoostState(): FarFieldBoostState {
+  return {
+    smoothedGain: 1.6,
+    noiseFloor: 0.0018,
+  };
+}
+
+/**
+ * Real-time far-field & low-voice adaptive pre-amp for live WebSocket streams.
+ * Cleanly lifts distant (3-5m) and whispered voices (rms as low as 0.0012)
+ * up to 6.2x toward clear speech level while soft-limiting loud close speech
+ * so fast/loud speakers never clip or distort.
+ */
+export function boostFarFieldFrame(
+  channel: Float32Array,
+  state: FarFieldBoostState
+): { boosted: Float32Array; rms: number; level: number } {
+  let sum = 0;
+  for (let i = 0; i < channel.length; i += 1) {
+    sum += channel[i] * channel[i];
+  }
+  const rms = Math.sqrt(sum / channel.length);
+
+  // Slowly track ambient room noise floor when quiet
+  if (rms < 0.014) {
+    state.noiseFloor = Math.max(
+      0.0008,
+      Math.min(0.012, state.noiseFloor * 0.96 + rms * 0.04)
+    );
+  }
+
+  // Amplify distant/soft speech up to 6.2x when above room floor, tame very loud close speech
+  let targetGain = 1.0;
+  const speechFloor = Math.max(0.0012, state.noiseFloor * 1.45);
+  if (rms > speechFloor && rms < 0.095) {
+    targetGain = Math.min(6.2, 0.115 / rms);
+  } else if (rms >= 0.24) {
+    targetGain = Math.max(0.65, 0.22 / rms);
+  } else if (rms <= speechFloor) {
+    // Keep moderate gentle gain in quiet rooms so soft syllable onset is never missed
+    targetGain = 1.6;
+  }
+
+  // Fast attack for quiet voices, smooth release to avoid pumping
+  const alpha = targetGain > state.smoothedGain ? 0.35 : 0.22;
+  state.smoothedGain = state.smoothedGain * (1 - alpha) + targetGain * alpha;
+
+  const boosted = new Float32Array(channel.length);
+  for (let i = 0; i < channel.length; i += 1) {
+    const v = channel[i] * state.smoothedGain;
+    // Soft-knee limiter above 0.90 prevents harsh digital clipping
+    boosted[i] =
+      v > 0.9
+        ? 0.9 + (v - 0.9) * 0.12
+        : v < -0.9
+          ? -0.9 + (v + 0.9) * 0.12
+          : v;
+  }
+
+  return {
+    boosted,
+    rms,
+    level: Math.min(1, rms * state.smoothedGain * 4.2),
+  };
+}
+
+/**
+ * Routes a raw microphone MediaStream through an 85Hz room-hum high-pass filter,
+ * far-field vocal gain boost, and smooth dynamics compressor so MediaRecorder captures
+ * distant and whispered speech clearly without clipping close speech.
+ */
+export function createFarFieldRecorderStream(rawStream: MediaStream): {
+  stream: MediaStream;
+  analyser: AnalyserNode;
+  cleanup: () => void;
+} | null {
+  try {
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    const ctx = new AudioCtxCtor();
+    const source = ctx.createMediaStreamSource(rawStream);
+
+    // Cut low-frequency AC / fan / room rumble below 85Hz so distant voices stand out
+    const highPass = ctx.createBiquadFilter();
+    highPass.type = "highpass";
+    highPass.frequency.value = 85;
+    highPass.Q.value = 0.7;
+
+    // Gentle vocal presence lift around 2.8kHz helps distant consonants stay intelligible
+    const presence = ctx.createBiquadFilter();
+    presence.type = "peaking";
+    presence.frequency.value = 2800;
+    presence.Q.value = 1.0;
+    presence.gain.value = 3.5;
+
+    // Pre-gain lifts low/far voices into the compressor's sweet spot
+    const preGain = ctx.createGain();
+    preGain.gain.value = 2.6;
+
+    // Smooth compressor tames loud close speech while keeping quiet distant speech loud & clear
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -26;
+    compressor.knee.value = 18;
+    compressor.ratio.value = 4.5;
+    compressor.attack.value = 0.005;
+    compressor.release.value = 0.12;
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+
+    const dest = ctx.createMediaStreamDestination();
+
+    source.connect(highPass);
+    highPass.connect(presence);
+    presence.connect(preGain);
+    preGain.connect(compressor);
+    compressor.connect(analyser);
+    compressor.connect(dest);
+
+    return {
+      stream: dest.stream,
+      analyser,
+      cleanup: () => {
+        try {
+          source.disconnect();
+          highPass.disconnect();
+          presence.disconnect();
+          preGain.disconnect();
+          compressor.disconnect();
+          analyser.disconnect();
+        } catch {
+          // ignore
+        }
+        void ctx.close().catch(() => {});
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 function encodePcm16ChunksToWavBase64(
   chunks: Int16Array[],
   sampleRate: number,
-  normalizeQuietVoice = false
+  normalizeQuietVoice = true
 ): string {
   let totalSamples = 0;
   let maxAbs = 0;
@@ -92,10 +240,10 @@ function encodePcm16ChunksToWavBase64(
     }
   }
 
-  // Gently boost quiet/soft voices up to 4.2x without clipping loud/fast speech
+  // Lift distant/whispered voices up to 6.8x without clipping loud/fast speech
   let gain = 1;
-  if (normalizeQuietVoice && maxAbs > 120 && maxAbs < 20000) {
-    gain = Math.min(4.2, 23000 / maxAbs);
+  if (normalizeQuietVoice && maxAbs > 65 && maxAbs < 22000) {
+    gain = Math.min(6.8, 25000 / maxAbs);
   }
 
   const dataByteLength = totalSamples * 2;
@@ -158,6 +306,7 @@ export class AlwaysOnSilentMic {
   private stream: MediaStream | null = null;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private highPassNode: BiquadFilterNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
   private silentGainNode: GainNode | null = null;
 
@@ -177,7 +326,7 @@ export class AlwaysOnSilentMic {
   private speechStartedAt = 0;
   private lastVoiceAt = 0;
   private peakRms = 0;
-  private noiseFloor = 0.006;
+  private noiseFloor = 0.0025;
   private smoothedLevel = 0;
 
   private options: Required<
@@ -197,13 +346,14 @@ export class AlwaysOnSilentMic {
     >;
 
   constructor(options: AlwaysOnMicOptions) {
+    const softBoost = options.softVoiceBoost ?? true;
     this.options = {
       silenceMs: options.silenceMs ?? 720,
       maxUtteranceMs: options.maxUtteranceMs ?? 16000,
-      minSpeechMs: options.minSpeechMs ?? 240,
-      preRollMs: options.preRollMs ?? 550,
-      baseThreshold: options.baseThreshold ?? 0.017,
-      softVoiceBoost: options.softVoiceBoost ?? false,
+      minSpeechMs: options.minSpeechMs ?? 200,
+      preRollMs: options.preRollMs ?? 600,
+      baseThreshold: options.baseThreshold ?? (softBoost ? 0.0075 : 0.015),
+      softVoiceBoost: softBoost,
       onLevel: options.onLevel,
       onSpeechStart: options.onSpeechStart,
       onBargeIn: options.onBargeIn,
@@ -258,11 +408,18 @@ export class AlwaysOnSilentMic {
     }
 
     const source = ctx.createMediaStreamSource(stream);
+    // 85Hz high-pass cuts low-frequency fan/AC/room rumble so distant/soft speech triggers cleanly
+    const highPass = ctx.createBiquadFilter();
+    highPass.type = "highpass";
+    highPass.frequency.value = 85;
+    highPass.Q.value = 0.7;
+
     const processor = ctx.createScriptProcessor(2048, 1, 1);
     const silentGain = ctx.createGain();
     silentGain.gain.value = 0;
 
     this.sourceNode = source;
+    this.highPassNode = highPass;
     this.processorNode = processor;
     this.silentGainNode = silentGain;
 
@@ -272,7 +429,8 @@ export class AlwaysOnSilentMic {
       this.handleAudioFrame(input, ctx.sampleRate);
     };
 
-    source.connect(processor);
+    source.connect(highPass);
+    highPass.connect(processor);
     processor.connect(silentGain);
     silentGain.connect(ctx.destination);
 
@@ -356,6 +514,14 @@ export class AlwaysOnSilentMic {
       }
       this.processorNode = null;
     }
+    if (this.highPassNode) {
+      try {
+        this.highPassNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.highPassNode = null;
+    }
     if (this.sourceNode) {
       try {
         this.sourceNode.disconnect();
@@ -416,22 +582,22 @@ export class AlwaysOnSilentMic {
 
     // Adaptive ambient noise floor when not currently speaking and not in barge-in playback
     if (!this.inSpeech && !this.bargeInMode) {
-      const clampedRms = Math.min(0.03, rms);
-      const minFloor = this.options.softVoiceBoost ? 0.002 : 0.004;
+      const clampedRms = Math.min(0.025, rms);
+      const minFloor = this.options.softVoiceBoost ? 0.0012 : 0.0035;
       this.noiseFloor = Math.max(
         minFloor,
-        Math.min(0.026, this.noiseFloor * 0.96 + clampedRms * 0.04)
+        Math.min(0.022, this.noiseFloor * 0.96 + clampedRms * 0.04)
       );
     }
 
-    const onsetMultiplier = this.options.softVoiceBoost ? 1.95 : 2.35;
-    const sustainMultiplier = this.options.softVoiceBoost ? 1.45 : 1.75;
+    const onsetMultiplier = this.options.softVoiceBoost ? 1.75 : 2.3;
+    const sustainMultiplier = this.options.softVoiceBoost ? 1.3 : 1.7;
     const onsetThreshold = this.bargeInMode
-      ? Math.max(this.options.baseThreshold * 2.1, this.noiseFloor * 3.4, 0.032)
+      ? Math.max(this.options.baseThreshold * 2.2, this.noiseFloor * 3.2, 0.026)
       : Math.max(this.options.baseThreshold, this.noiseFloor * onsetMultiplier);
     const requiredFrames = this.bargeInMode ? 3 : 2;
     const sustainThreshold = Math.max(
-      this.options.baseThreshold * 0.65,
+      this.options.baseThreshold * 0.6,
       this.noiseFloor * sustainMultiplier
     );
 

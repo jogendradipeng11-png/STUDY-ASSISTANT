@@ -12,11 +12,21 @@
     color: #0f172a;
     background-color: #f8fafc;
     overflow-x: clip;
+    overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
 
   body {
     overflow-x: clip;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+  }
+
+  button,
+  a,
+  select,
+  input {
+    touch-action: manipulation;
   }
 
   h1,
@@ -38,6 +48,10 @@
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 .pb-safe {

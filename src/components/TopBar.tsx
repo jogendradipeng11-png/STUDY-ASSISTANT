@@ -30,7 +30,7 @@ export function TopBar({
   cloudSyncControl,
 }: TopBarProps) {
   return (
-    <header className="no-print sticky top-0 z-30 h-14 md:h-16 bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-5 lg:px-6 flex items-center justify-between gap-2 sm:gap-4 lg:gap-6">
+    <header className="no-print sticky top-0 z-30 pt-safe select-none bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 sm:px-5 lg:px-6 flex items-center justify-between gap-2 sm:gap-4 lg:gap-6 min-h-14 md:min-h-16">
       {/* Zone 1: Menu toggle (mobile/tablet) + Brand wordmark */}
       <div className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
         <button
@@ -78,9 +78,9 @@ export function TopBar({
         })}
       </nav>
 
-      {/* Zone 3: Secondary utilities (tablet/desktop) & primary Talk Now action */}
+      {/* Zone 3: Secondary utilities (tablet/desktop), direct Mobile Install App button & primary Talk Now action */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-        {/* Cloud Sync, Watch, and Install App are shown in TopBar on md+ (and cleanly inside the Mobile Menu drawer on phones so mobile header never crowds) */}
+        {/* Cloud Sync, Watch, and Install App are shown in TopBar on md+ */}
         <div className="hidden md:flex items-center gap-1.5 lg:gap-2">
           {cloudSyncControl}
           <button
@@ -93,6 +93,11 @@ export function TopBar({
             <span className="hidden xl:inline">Watch</span>
           </button>
           <PWAInstallButton />
+        </div>
+
+        {/* Direct Mobile Install App button (automatically hides once installed as a standalone phone app) */}
+        <div className="md:hidden flex items-center">
+          <PWAInstallButton variant="mobile" />
         </div>
 
         {/* Compact mobile-only Watch button on sm (480–767px) when width permits */}

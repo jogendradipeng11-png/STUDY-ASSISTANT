@@ -50,6 +50,7 @@ import {
   VOICE_PERSONALITY_OPTIONS,
 } from "../data/defaults";
 import { blobToBase64 } from "../utils/audio";
+import { createFarFieldRecorderStream } from "../utils/alwaysOnMic";
 import {
   getSilentKeepAliveWavUrl,
   requestAudioWakeLock,
@@ -1749,7 +1750,9 @@ export function AssistantView({
           ? "audio/webm"
           : "audio/mp4";
 
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const farField = createFarFieldRecorderStream(stream);
+      const recordStream = farField ? farField.stream : stream;
+      const recorder = new MediaRecorder(recordStream, { mimeType });
       recordedChunksRef.current = [];
 
       recorder.ondataavailable = (ev) => {
@@ -1760,6 +1763,7 @@ export function AssistantView({
 
       recorder.onstop = async () => {
         cleanupMicVad();
+        farField?.cleanup();
         stream.getTracks().forEach((t) => t.stop());
         setIsRecording(false);
         const blob = new Blob(recordedChunksRef.current, { type: mimeType });
@@ -1797,19 +1801,25 @@ export function AssistantView({
       recorder.start();
       setIsRecording(true);
 
-      // Auto-detect natural pause after user speaks so Jogi Jarvis replies automatically
+      // Auto-detect natural pause after user speaks (including soft/distant voices)
       try {
-        const vadCtx = new AudioContext();
-        micVadCtxRef.current = vadCtx;
-        const src = vadCtx.createMediaStreamSource(stream);
-        const analyser = vadCtx.createAnalyser();
-        analyser.fftSize = 1024;
-        src.connect(analyser);
+        let analyser: AnalyserNode;
+        if (farField) {
+          analyser = farField.analyser;
+        } else {
+          const vadCtx = new AudioContext();
+          micVadCtxRef.current = vadCtx;
+          const src = vadCtx.createMediaStreamSource(stream);
+          analyser = vadCtx.createAnalyser();
+          analyser.fftSize = 1024;
+          src.connect(analyser);
+        }
         const samples = new Float32Array(analyser.fftSize);
 
         let voiceFrames = 0;
         let heardSpeech = false;
         let lastSpeechAt = Date.now();
+        let noiseFloor = 0.004;
         const startedAt = Date.now();
 
         micVadIntervalRef.current = window.setInterval(() => {
@@ -1824,10 +1834,14 @@ export function AssistantView({
           }
           const rms = Math.sqrt(sum / samples.length);
           const now = Date.now();
-          if (rms > 0.018) {
+          if (!heardSpeech && rms < 0.02) {
+            noiseFloor = Math.max(0.002, Math.min(0.015, noiseFloor * 0.94 + rms * 0.06));
+          }
+          const threshold = Math.max(0.008, noiseFloor * 1.75);
+          if (rms > threshold) {
             voiceFrames += 1;
             lastSpeechAt = now;
-            if (voiceFrames >= 3) {
+            if (voiceFrames >= 2) {
               heardSpeech = true;
             }
           }

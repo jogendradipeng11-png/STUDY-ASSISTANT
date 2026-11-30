@@ -33,7 +33,7 @@ export function MobileBottomNav({
   return (
     <nav
       aria-label="Mobile navigation"
-      className="no-print md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe shadow-[0_-4px_16px_-6px_rgba(15,23,42,0.08)]"
+      className="no-print md:hidden fixed bottom-0 inset-x-0 z-30 select-none bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe shadow-[0_-4px_16px_-6px_rgba(15,23,42,0.08)]"
     >
       <div className="grid grid-cols-6 h-14">
         {MOBILE_TABS.map(({ id, label, Icon }) => {

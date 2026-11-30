@@ -3,7 +3,7 @@ import { Check, Copy, Download, MonitorSmartphone, X } from "lucide-react";
 import { usePWAInstall } from "../hooks/usePWAInstall";
 
 interface PWAInstallButtonProps {
-  variant?: "compact" | "full";
+  variant?: "compact" | "mobile" | "full";
 }
 
 export function PWAInstallButton({
@@ -44,17 +44,23 @@ export function PWAInstallButton({
         onClick={() => void handleClick()}
         title={
           isInstallable
-            ? "Install Jogi Jarvis App directly on your device"
-            : "Install Jogi Jarvis as a desktop or mobile app"
+            ? "Install Jogi Jarvis App directly on your phone or desktop"
+            : "Install Jogi Jarvis as a full-screen mobile or desktop app"
         }
         className={
           variant === "full"
             ? "w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg shadow-xs transition-colors whitespace-nowrap min-h-[40px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-            : `inline-flex items-center justify-center gap-1.5 px-2.5 lg:px-3 py-2 text-xs lg:text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 min-h-[40px] min-w-[40px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
-                isInstallable
-                  ? "text-blue-800 bg-blue-50 hover:bg-blue-100 border-blue-300"
-                  : "text-slate-800 bg-white hover:bg-slate-50 border-slate-200"
-              }`
+            : variant === "mobile"
+              ? `inline-flex items-center justify-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-xl border transition-colors whitespace-nowrap shrink-0 min-h-[40px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  isInstallable
+                    ? "text-blue-800 bg-blue-50 hover:bg-blue-100 border-blue-300"
+                    : "text-slate-800 bg-white hover:bg-slate-50 border-slate-200"
+                }`
+              : `inline-flex items-center justify-center gap-1.5 px-2.5 lg:px-3 py-2 text-xs lg:text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 min-h-[40px] min-w-[40px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  isInstallable
+                    ? "text-blue-800 bg-blue-50 hover:bg-blue-100 border-blue-300"
+                    : "text-slate-800 bg-white hover:bg-slate-50 border-slate-200"
+                }`
         }
       >
         <Download
@@ -62,8 +68,18 @@ export function PWAInstallButton({
             variant === "full" ? "text-white" : "text-blue-700"
           }`}
         />
-        <span className={variant === "full" ? "" : "hidden lg:inline"}>
-          {variant === "full" ? "Install Jogi Jarvis App" : "Install App"}
+        <span
+          className={
+            variant === "full" || variant === "mobile"
+              ? ""
+              : "hidden lg:inline"
+          }
+        >
+          {variant === "full"
+            ? "Install Jogi Jarvis App"
+            : variant === "mobile"
+              ? "Install"
+              : "Install App"}
         </span>
       </button>
 
@@ -112,36 +128,46 @@ export function PWAInstallButton({
             {isIOS ? (
               <ol className="space-y-2.5 text-sm text-slate-700 list-decimal pl-5">
                 <li>
-                  Tap the <strong className="text-slate-900">Share</strong>{" "}
-                  button in Safari&apos;s toolbar.
+                  Open this app URL directly in{" "}
+                  <strong className="text-slate-900">Safari</strong> on your
+                  iPhone or iPad.
                 </li>
                 <li>
-                  Scroll down and tap{" "}
+                  Tap the <strong className="text-slate-900">Share</strong>{" "}
+                  button at the bottom of Safari, then tap{" "}
                   <strong className="text-slate-900">Add to Home Screen</strong>
                   .
                 </li>
                 <li>
-                  Tap <strong className="text-slate-900">Add</strong> to create
-                  the Jogi Jarvis app icon.
+                  Tap <strong className="text-slate-900">Add</strong>, then open{" "}
+                  <strong className="text-slate-900">Jogi Jarvis</strong> from
+                  your home screen — it launches full-screen like a real mobile
+                  app (no browser bar).
                 </li>
               </ol>
             ) : (
               <div className="space-y-3 text-sm text-slate-700">
                 {isInIframe && (
                   <div className="rounded-xl bg-blue-50 border border-blue-200 px-3.5 py-2.5 text-xs text-blue-900 leading-relaxed">
-                    Chrome shows the one-click install prompt when opened in a
-                    full browser tab (such as your live site URL).
+                    To save as a full-screen mobile app (without the browser
+                    address bar), copy the direct app URL below and open it in{" "}
+                    <strong>Google Chrome</strong> on your phone.
                   </div>
                 )}
                 <ol className="space-y-2.5 list-decimal pl-5">
                   <li>
-                    In Google Chrome, click the{" "}
-                    <strong className="text-slate-900">Install</strong> icon on
-                    the right side of the address bar, then click{" "}
-                    <strong className="text-slate-900">Install</strong>.
+                    <strong className="text-slate-900">On Android Chrome:</strong>{" "}
+                    Tap Chrome&apos;s{" "}
+                    <strong className="text-slate-900">⋮ Menu</strong> →{" "}
+                    <strong className="text-slate-900">Add to Home screen</strong>{" "}
+                    → choose <strong className="text-slate-900">Install</strong>{" "}
+                    (not &ldquo;Create shortcut&rdquo;) so it opens as a true
+                    full-screen mobile app without the browser bar.
                   </li>
                   <li>
-                    Or click Chrome&apos;s{" "}
+                    <strong className="text-slate-900">On Desktop Chrome:</strong>{" "}
+                    Click the <strong className="text-slate-900">Install</strong>{" "}
+                    icon in the right side of the address bar, or{" "}
                     <strong className="text-slate-900">⋮ Menu</strong> →{" "}
                     <strong className="text-slate-900">
                       Cast, save, and share
@@ -149,19 +175,14 @@ export function PWAInstallButton({
                     →{" "}
                     <strong className="text-slate-900">
                       Install page as app…
-                    </strong>{" "}
-                    (or <strong className="text-slate-900">Create shortcut…</strong>{" "}
-                    with <strong className="text-slate-900">Open as window</strong>{" "}
-                    checked).
-                  </li>
-                  <li>
-                    On Android Chrome, tap{" "}
-                    <strong className="text-slate-900">⋮ Menu</strong> →{" "}
-                    <strong className="text-slate-900">Install app</strong> or{" "}
-                    <strong className="text-slate-900">
-                      Add to Home screen
                     </strong>
                     .
+                  </li>
+                  <li>
+                    Once saved, launch{" "}
+                    <strong className="text-slate-900">Jogi Jarvis</strong> from
+                    your phone&apos;s home screen icon for native full-screen
+                    mobile mode.
                   </li>
                 </ol>
               </div>

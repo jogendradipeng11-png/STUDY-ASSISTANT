@@ -52,7 +52,11 @@ import {
   resolveSpeechRecLocale,
   type BrowserSpeechRecognition,
 } from "../utils/speechRecognition";
-import { AlwaysOnSilentMic } from "../utils/alwaysOnMic";
+import {
+  AlwaysOnSilentMic,
+  boostFarFieldFrame,
+  createFarFieldBoostState,
+} from "../utils/alwaysOnMic";
 import {
   speakPipelinedHumanVoice,
   StreamingHumanVoiceQueue,
@@ -816,9 +820,10 @@ export function LiveVoiceView({
     const mic = new AlwaysOnSilentMic({
       silenceMs: 360,
       maxUtteranceMs: 16000,
-      minSpeechMs: 180,
-      preRollMs: 480,
-      baseThreshold: 0.016,
+      minSpeechMs: 160,
+      preRollMs: 560,
+      baseThreshold: 0.0075,
+      softVoiceBoost: true,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
         setAudioLevel(isMutedRef.current ? 0 : level);
@@ -1284,12 +1289,19 @@ export function LiveVoiceView({
             setStatus("connected");
             sessionPointsAwardedRef.current = false;
 
-            // Start 16kHz PCM microphone streaming once Gemini Live session is ready
+            // Start 16kHz PCM microphone streaming with 85Hz room-hum filter + far-field/low-voice boost
             const inputCtx = new AudioContext({ sampleRate: 16000 });
             inputAudioCtxRef.current = inputCtx;
             const source = inputCtx.createMediaStreamSource(stream);
-            const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+            const highPass = inputCtx.createBiquadFilter();
+            highPass.type = "highpass";
+            highPass.frequency.value = 85;
+            highPass.Q.value = 0.7;
+
+            // 1024 samples @ 16kHz = 64ms chunks for fast response + long-distance/low-voice clarity
+            const processor = inputCtx.createScriptProcessor(1024, 1, 1);
             processorRef.current = processor;
+            const farFieldState = createFarFieldBoostState();
 
             processor.onaudioprocess = (e) => {
               if (
@@ -1305,22 +1317,20 @@ export function LiveVoiceView({
                 return;
               }
 
-              let sum = 0;
-              for (let i = 0; i < channel.length; i++) {
-                sum += channel[i] * channel[i];
-              }
-              micLevelRef.current = Math.min(
-                1,
-                Math.sqrt(sum / channel.length) * 4.5
+              const { boosted, level } = boostFarFieldFrame(
+                channel,
+                farFieldState
               );
+              micLevelRef.current = level;
 
-              const base64Audio = float32ToPcm16Base64(channel);
+              const base64Audio = float32ToPcm16Base64(boosted);
               wsRef.current.send(
                 JSON.stringify({ type: "audio", audio: base64Audio })
               );
             };
 
-            source.connect(processor);
+            source.connect(highPass);
+            highPass.connect(processor);
             processor.connect(inputCtx.destination);
 
             timerRef.current = window.setInterval(() => {

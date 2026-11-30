@@ -43,7 +43,11 @@ import {
   getReadyLocalModelKey,
   isLocalBrowserEnginePreferred,
 } from "../utils/localLlm";
-import { AlwaysOnSilentMic } from "../utils/alwaysOnMic";
+import {
+  AlwaysOnSilentMic,
+  boostFarFieldFrame,
+  createFarFieldBoostState,
+} from "../utils/alwaysOnMic";
 
 type SessionStatus = "idle" | "connecting" | "connected" | "error";
 type TransportMode = "live-ws" | "handsfree-https";
@@ -640,8 +644,8 @@ export function TranslateView({
       silenceMs: 300,
       maxUtteranceMs: 18000,
       minSpeechMs: 140,
-      preRollMs: 560,
-      baseThreshold: 0.0085,
+      preRollMs: 600,
+      baseThreshold: 0.007,
       softVoiceBoost: true,
       onLevel: (level) => {
         if (!handsFreeActiveRef.current) return;
@@ -1049,13 +1053,17 @@ export function TranslateView({
             const inputCtx = new AudioContext({ sampleRate: 16000 });
             inputAudioCtxRef.current = inputCtx;
             const source = inputCtx.createMediaStreamSource(stream);
+            // High-pass filter at 85Hz removes distant AC/fan rumble so far-field gain boosts voices cleanly
+            const highPass = inputCtx.createBiquadFilter();
+            highPass.type = "highpass";
+            highPass.frequency.value = 85;
+            highPass.Q.value = 0.707;
             // 1024 samples @ 16kHz = 64ms chunks for ultra-fast live listening and instant barge-in
             const processor = inputCtx.createScriptProcessor(1024, 1, 1);
             processorRef.current = processor;
 
-            // Smooth automatic soft-voice pre-amp so BOTH quiet/soft speech ("slow sound")
-            // AND fast/loud speech are heard crystal-clearly without clipping
-            let smoothedGain = 1.0;
+            // Adaptive far-field & whisper pre-amp so distant, low-voice, AND fast/loud speech are all crystal-clear
+            const farFieldState = createFarFieldBoostState();
 
             processor.onaudioprocess = (e) => {
               if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -1066,34 +1074,9 @@ export function TranslateView({
                 micLevelRef.current = 0;
                 return;
               }
-              let sum = 0;
-              for (let i = 0; i < channel.length; i += 1) {
-                sum += channel[i] * channel[i];
-              }
-              const rms = Math.sqrt(sum / channel.length);
 
-              // Target comfortable speech RMS (~0.095): boost quiet speech up to 3.4x, keep loud speech unclipped
-              let targetGain = 1.0;
-              if (rms > 0.003 && rms < 0.085) {
-                targetGain = Math.min(3.4, 0.095 / rms);
-              } else if (rms >= 0.24) {
-                targetGain = Math.max(0.65, 0.22 / rms);
-              }
-              smoothedGain = smoothedGain * 0.72 + targetGain * 0.28;
-
-              const boosted = new Float32Array(channel.length);
-              for (let i = 0; i < channel.length; i += 1) {
-                const v = channel[i] * smoothedGain;
-                // Smooth soft-knee limiter so rapid loud speech stays crisp and never distorts
-                boosted[i] =
-                  v > 0.92
-                    ? 0.92 + (v - 0.92) * 0.15
-                    : v < -0.92
-                      ? -0.92 + (v + 0.92) * 0.15
-                      : v;
-              }
-
-              micLevelRef.current = Math.min(1, rms * smoothedGain * 4.2);
+              const { boosted, level } = boostFarFieldFrame(channel, farFieldState);
+              micLevelRef.current = level;
 
               const base64Audio = float32ToPcm16Base64(boosted);
               wsRef.current.send(
@@ -1101,7 +1084,8 @@ export function TranslateView({
               );
             };
 
-            source.connect(processor);
+            source.connect(highPass);
+            highPass.connect(processor);
             processor.connect(inputCtx.destination);
 
             timerRef.current = window.setInterval(() => {

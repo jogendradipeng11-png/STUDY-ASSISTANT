@@ -1095,6 +1095,7 @@ async function startServer() {
         imageMimeType = "image/jpeg",
         targetLanguage = "Auto-Detect",
         mode = "exact",
+        includeOriginal = false,
         profile,
       } = req.body as {
         text?: string;
@@ -1102,6 +1103,7 @@ async function startServer() {
         imageMimeType?: string;
         targetLanguage?: string;
         mode?: "exact" | "translate" | "explain";
+        includeOriginal?: boolean;
         profile?: ProfilePayload;
       };
 
@@ -1112,25 +1114,62 @@ async function startServer() {
         });
       }
 
+      const effectiveTargetLang =
+        targetLanguage && targetLanguage !== "Auto-Detect"
+          ? targetLanguage
+          : profile?.preferredLanguage &&
+              profile.preferredLanguage !== "Auto-Detect"
+            ? profile.preferredLanguage
+            : "English";
+
       const targetLangInstruction =
         targetLanguage && targetLanguage !== "Auto-Detect"
           ? `Output MUST be written naturally in ${targetLanguage} using its authentic native script (for example, Odia in ଓଡ଼ିଆ, Hindi in हिन्दी, English in English).`
-          : "Keep the exact original language and script of the text.";
+          : mode === "exact"
+            ? "Keep the exact original language and script of the text."
+            : `Output MUST be written naturally in ${effectiveTargetLang} using its authentic native script.`;
 
       const studentContext =
         profile?.role === "student"
           ? `The listener is ${profile.name} (${profile.grade || "school student"}).`
           : `The listener is ${profile?.name || "Jogi"}.`;
 
+      const wantsDualJson = Boolean(
+        imageBase64 && includeOriginal && mode !== "exact"
+      );
+
       let taskPrompt = "";
       if (imageBase64 && mode === "exact") {
         taskPrompt = [
-          "Extract all readable text cleanly from this textbook, notebook, or worksheet image in reading order.",
+          "Extract all readable text cleanly from this camera image, textbook, notebook, sign, or document in natural reading order.",
           "Return ONLY the clean extracted text formatted into natural readable paragraphs/sentences with no extra commentary or markdown headers.",
-          targetLanguage && targetLanguage !== "Auto-Detect"
-            ? `If the text is in another language, translate it cleanly into ${targetLanguage} so it can be read aloud directly.`
-            : "Preserve the exact original language and script.",
+          "Preserve the exact original language and script printed or written in the image.",
         ].join("\n");
+      } else if (imageBase64 && mode === "translate") {
+        taskPrompt = wantsDualJson
+          ? [
+              "Read ALL visible text from this camera image/document carefully in reading order.",
+              `Translate the full text naturally and accurately into ${effectiveTargetLang} using its authentic native script so the listener can read and understand it aloud effortlessly.`,
+              'Return ONLY valid JSON with no markdown code fences in this exact shape: {"originalText":"<exact extracted text in original language>","preparedText":"<clean natural translation in target language ready to read aloud>"}',
+            ].join("\n")
+          : [
+              "Read ALL visible text from this camera image/document carefully in reading order.",
+              `Translate it naturally and accurately into ${effectiveTargetLang} using its authentic native script for smooth read-aloud listening.`,
+              "Return ONLY the translated reading text without preamble or markdown symbols.",
+            ].join("\n");
+      } else if (imageBase64 && mode === "explain") {
+        taskPrompt = wantsDualJson
+          ? [
+              `${studentContext} Quickly read ALL visible text from this camera image, book page, document, or notice.`,
+              `Translate and explain what it means in crystal-clear, fast, simple ${effectiveTargetLang} (using its authentic native script) so the listener immediately understands it when spoken aloud.`,
+              "Be fast and direct: start with a 1-sentence main meaning, then explain the key points in 2-5 short, clear spoken sentences (no markdown asterisks, bullets, or headers).",
+              'Return ONLY valid JSON with no markdown code fences in this exact shape: {"originalText":"<exact extracted text in original language>","preparedText":"<fast clear translated explanation in target language ready to read aloud>"}',
+            ].join("\n")
+          : [
+              `${studentContext} Quickly read ALL visible text from this camera image, book page, or document.`,
+              `Translate and explain the meaning simply and clearly in ${effectiveTargetLang} (using its authentic native script) in short, direct spoken sentences.`,
+              "Return ONLY clean plain spoken paragraphs (no markdown asterisks, bullets, or code blocks).",
+            ].join("\n");
       } else if (mode === "translate") {
         taskPrompt = [
           "Translate the provided passage naturally and accurately for smooth read-aloud listening.",
@@ -1159,6 +1198,7 @@ async function startServer() {
       });
 
       let preparedText = "";
+      let originalText = "";
       let lastErr: unknown = null;
 
       if (hasGeminiKey()) {
@@ -1167,12 +1207,34 @@ async function startServer() {
           const { response } = await generateGeminiTextWithFallback(
             ai,
             [{ role: "user", parts }],
-            () => ({
+            (model) => ({
               systemInstruction:
-                "You are Jogi Jarvis, an expert multilingual reading coach and study teacher.",
+                "You are Jogi Jarvis, an ultra-fast multilingual camera reader, translator, and clear study teacher.",
+              ...(model.includes("2.5")
+                ? { thinkingConfig: { thinkingBudget: 0 } }
+                : {}),
+              maxOutputTokens: mode === "explain" ? 600 : 850,
             })
           );
-          preparedText = response.text?.trim() || "";
+          const rawOut = response.text?.trim() || "";
+          if (wantsDualJson && rawOut) {
+            try {
+              const cleanedJson = rawOut
+                .replace(/^```(?:json)?\s*/i, "")
+                .replace(/\s*```$/i, "")
+                .trim();
+              const parsed = JSON.parse(cleanedJson) as {
+                originalText?: string;
+                preparedText?: string;
+              };
+              originalText = (parsed.originalText || "").trim();
+              preparedText = (parsed.preparedText || rawOut).trim();
+            } catch {
+              preparedText = rawOut;
+            }
+          } else {
+            preparedText = rawOut;
+          }
         } catch (err) {
           lastErr = err;
         }
@@ -1202,7 +1264,11 @@ async function startServer() {
         throw lastErr || new Error("Could not prepare text for reading.");
       }
 
-      return res.json({ text: preparedText });
+      return res.json({
+        text: preparedText,
+        ...(originalText ? { originalText } : {}),
+        languageUsed: mode === "exact" ? targetLanguage : effectiveTargetLang,
+      });
     } catch (err) {
       const formatted = formatApiError(err);
       return res.status(formatted.status).json({ error: formatted.message });

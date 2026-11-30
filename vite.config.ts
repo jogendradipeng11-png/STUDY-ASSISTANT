@@ -28,8 +28,10 @@ export default defineConfig(() => {
           theme_color: '#1D4ED8',
           background_color: '#F8FAFC',
           display: 'standalone',
+          display_override: ['standalone', 'fullscreen', 'minimal-ui'],
+          prefer_related_applications: false,
           orientation: 'any',
-          start_url: '/',
+          start_url: '/?source=pwa',
           scope: '/',
           categories: ['education', 'productivity'],
           icons: [
