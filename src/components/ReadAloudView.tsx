@@ -18,6 +18,8 @@ import {
   Trash2,
   Volume2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import type { FamilyProfile, StudyNote, VoiceName } from "../types";
 import { VOICE_OPTIONS } from "../data/defaults";
@@ -163,6 +165,13 @@ export function ReadAloudView({
   const [cameraFacing, setCameraFacing] = useState<"environment" | "user">(
     "environment"
   );
+  const [cameraZoom, setCameraZoom] = useState(1);
+  const [cameraZoomRange, setCameraZoomRange] = useState<{
+    min: number;
+    max: number;
+    step: number;
+    hardware: boolean;
+  }>({ min: 1, max: 4, step: 0.1, hardware: false });
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -236,14 +245,48 @@ export function ReadAloudView({
     stopCameraStream();
     setCameraOpen(false);
     setCameraStarting(false);
+    setCameraZoom(1);
+    setCameraZoomRange({ min: 1, max: 4, step: 0.1, hardware: false });
     setCameraError(null);
   }, [stopCameraStream]);
+
+  const handleCameraZoomChange = useCallback(
+    async (nextValue: number) => {
+      const clamped = Number(
+        Math.min(
+          cameraZoomRange.max,
+          Math.max(cameraZoomRange.min, nextValue)
+        ).toFixed(2)
+      );
+      setCameraZoom(clamped);
+
+      if (!cameraZoomRange.hardware) return;
+      const track = cameraStreamRef.current?.getVideoTracks?.()[0];
+      if (!track || typeof track.applyConstraints !== "function") return;
+
+      try {
+        await track.applyConstraints({
+          advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+        });
+      } catch {
+        // Fallback cleanly to digital crop zoom if hardware zoom constraint is rejected
+        setCameraZoomRange((prev) => ({
+          ...prev,
+          max: Math.min(4, prev.max),
+          hardware: false,
+        }));
+      }
+    },
+    [cameraZoomRange.hardware, cameraZoomRange.max, cameraZoomRange.min]
+  );
 
   const startCameraStream = useCallback(
     async (facing: "environment" | "user") => {
       stopCameraStream();
       setCameraError(null);
       setCameraStarting(true);
+      setCameraZoom(1);
+      setCameraZoomRange({ min: 1, max: 4, step: 0.1, hardware: false });
 
       if (
         typeof navigator === "undefined" ||
@@ -277,6 +320,45 @@ export function ReadAloudView({
         }
 
         cameraStreamRef.current = stream;
+
+        const videoTrack = stream.getVideoTracks()[0];
+        const caps =
+          videoTrack && typeof videoTrack.getCapabilities === "function"
+            ? (videoTrack.getCapabilities() as MediaTrackCapabilities & {
+                zoom?: { min: number; max: number; step?: number };
+              })
+            : null;
+        if (
+          caps?.zoom &&
+          typeof caps.zoom.min === "number" &&
+          typeof caps.zoom.max === "number" &&
+          caps.zoom.max > caps.zoom.min
+        ) {
+          const minZoom = Math.max(1, caps.zoom.min);
+          const maxZoom = Math.min(8, caps.zoom.max);
+          const step =
+            caps.zoom.step && caps.zoom.step > 0
+              ? Math.min(caps.zoom.step, 0.1)
+              : 0.1;
+          const currentSettings =
+            typeof videoTrack.getSettings === "function"
+              ? (videoTrack.getSettings() as MediaTrackSettings & {
+                  zoom?: number;
+                })
+              : null;
+          const initialZoom =
+            typeof currentSettings?.zoom === "number"
+              ? Math.min(maxZoom, Math.max(minZoom, currentSettings.zoom))
+              : minZoom;
+          setCameraZoomRange({
+            min: minZoom,
+            max: maxZoom,
+            step,
+            hardware: true,
+          });
+          setCameraZoom(initialZoom);
+        }
+
         if (cameraVideoRef.current) {
           cameraVideoRef.current.srcObject = stream;
           await cameraVideoRef.current.play().catch(() => {
@@ -721,29 +803,47 @@ export function ReadAloudView({
         return;
       }
 
+      // Crop center region when using digital zoom so small textbook print is captured at full native resolution
+      const useDigitalCrop = !cameraZoomRange.hardware && cameraZoom > 1;
+      const srcWidth = useDigitalCrop
+        ? video.videoWidth / cameraZoom
+        : video.videoWidth;
+      const srcHeight = useDigitalCrop
+        ? video.videoHeight / cameraZoom
+        : video.videoHeight;
+      const srcX = (video.videoWidth - srcWidth) / 2;
+      const srcY = (video.videoHeight - srcHeight) / 2;
+
       // 1024px @ 0.76 JPEG keeps text razor-sharp while uploading 3-4x faster for instant camera reading
       const maxDim = 1024;
-      const scale = Math.min(
-        1,
-        maxDim / Math.max(video.videoWidth, video.videoHeight)
-      );
+      const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
       const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      canvas.width = Math.max(1, Math.round(srcWidth * scale));
+      canvas.height = Math.max(1, Math.round(srcHeight * scale));
       const ctx = canvas.getContext("2d");
       if (!ctx) {
         setCameraError("Could not capture camera frame.");
         return;
       }
 
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(
+        video,
+        srcX,
+        srcY,
+        srcWidth,
+        srcHeight,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
       const dataUrl = canvas.toDataURL("image/jpeg", 0.76);
       const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
 
       // Keep camera open so user can read, translate, listen, and point at the next page continuously
       await processCapturedImage(base64, "image/jpeg", chosenMode, overrideLang);
     },
-    [processCapturedImage]
+    [cameraZoom, cameraZoomRange.hardware, processCapturedImage]
   );
 
   const handleCameraLanguageChange = useCallback(
@@ -1600,7 +1700,12 @@ export function ReadAloudView({
                     autoPlay
                     playsInline
                     muted
-                    className="w-full h-full object-cover"
+                    style={
+                      !cameraZoomRange.hardware && cameraZoom > 1
+                        ? { transform: `scale(${cameraZoom})` }
+                        : undefined
+                    }
+                    className="w-full h-full object-cover origin-center transition-transform duration-100"
                   />
 
                   {/* Subtle page framing corners */}
@@ -1615,6 +1720,14 @@ export function ReadAloudView({
                       <span className="absolute -bottom-0.5 -right-0.5 h-5 w-5 sm:h-6 sm:w-6 border-b-2 border-r-2 border-blue-400 rounded-br-xl" />
                     </div>
                   )}
+
+                  {!cameraError &&
+                    !cameraStarting &&
+                    cameraZoom > cameraZoomRange.min + 0.01 && (
+                      <div className="pointer-events-none absolute top-3 right-3 px-2 py-0.5 rounded-md bg-slate-950/80 border border-slate-700/80 text-[11px] font-mono font-semibold text-blue-300 shadow">
+                        {cameraZoom.toFixed(1)}x
+                      </div>
+                    )}
 
                   {(isScanningPhoto || isPreparing) && !cameraError && (
                     <div className="absolute top-3 left-3 right-3 flex justify-center pointer-events-none">
@@ -1662,6 +1775,71 @@ export function ReadAloudView({
 
                 {/* Direct On-Camera Action Dock */}
                 <div className="p-2.5 sm:p-3.5 bg-slate-900 border-t border-slate-800 space-y-2 shrink-0">
+                  {!cameraError && (
+                    <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-950/75 border border-slate-800">
+                      <button
+                        type="button"
+                        disabled={
+                          cameraStarting || cameraZoom <= cameraZoomRange.min
+                        }
+                        onClick={() =>
+                          void handleCameraZoomChange(cameraZoom - 0.25)
+                        }
+                        aria-label="Zoom out camera"
+                        title="Zoom out"
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 transition-colors shrink-0"
+                      >
+                        <ZoomOut className="h-3.5 w-3.5" />
+                      </button>
+
+                      <input
+                        type="range"
+                        aria-label="Camera zoom level"
+                        min={cameraZoomRange.min}
+                        max={cameraZoomRange.max}
+                        step={cameraZoomRange.step}
+                        value={cameraZoom}
+                        disabled={cameraStarting}
+                        onChange={(e) =>
+                          void handleCameraZoomChange(
+                            parseFloat(e.target.value)
+                          )
+                        }
+                        className="flex-1 h-1.5 rounded-lg appearance-none bg-slate-700 accent-blue-500 cursor-pointer disabled:opacity-40"
+                      />
+
+                      <button
+                        type="button"
+                        disabled={
+                          cameraStarting || cameraZoom >= cameraZoomRange.max
+                        }
+                        onClick={() =>
+                          void handleCameraZoomChange(cameraZoom + 0.25)
+                        }
+                        aria-label="Zoom in camera"
+                        title="Zoom in"
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 transition-colors shrink-0"
+                      >
+                        <ZoomIn className="h-3.5 w-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={
+                          cameraStarting ||
+                          cameraZoom <= cameraZoomRange.min + 0.01
+                        }
+                        onClick={() =>
+                          void handleCameraZoomChange(cameraZoomRange.min)
+                        }
+                        title="Reset zoom to 1.0x"
+                        className="min-w-[42px] px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-[11px] font-mono font-semibold text-blue-300 text-center transition-colors shrink-0"
+                      >
+                        {cameraZoom.toFixed(1)}x
+                      </button>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
                     <button
                       type="button"
